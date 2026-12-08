@@ -9,10 +9,14 @@ use gpui_kit::*;
 
 use crate::analytics::Counter;
 use crate::app::{
-    ImportKnownHosts, ImportMobaXterm, ImportSecureCrt, ImportSshConfig, ImportTabby, ImportXshell,
+    ImportJumpServer, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt, ImportSshConfig,
+    ImportTabby, ImportXshell,
 };
 use crate::host::{ImportOutcome, ImportSource, open_import_dialog};
-use crate::i18n::tn;
+use crate::i18n::{t, tn};
+use crate::jumpserver::{
+    ApiFetch, ImportOutcome as JumpServerOutcome, open_jumpserver_import_dialog,
+};
 
 use super::workspace_view::Workspace;
 
@@ -69,6 +73,67 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_import(ImportSource::SecureCrt, window, cx);
+    }
+
+    /// 从 JumpServer 导入…: the wizard reads the bastion through the real
+    /// API; tests open it with a fetcher of their own.
+    pub(super) fn on_import_jumpserver(
+        &mut self,
+        _: &ImportJumpServer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_jumpserver_import(std::sync::Arc::new(ApiFetch), window, cx);
+    }
+
+    /// Open the wizard with `fetcher` reading the bastion.
+    pub fn open_jumpserver_import(
+        &mut self,
+        fetcher: std::sync::Arc<dyn crate::jumpserver::JumpServerFetch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.entity().downgrade();
+        let on_imported = Rc::new(
+            move |outcome: JumpServerOutcome, window: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.jumpserver_imported(outcome, window, cx)
+                    })
+                    .ok();
+            },
+        );
+        let return_focus = self.host_panel.read(cx).focus_handle(cx);
+        open_jumpserver_import_dialog(
+            self.store.clone(),
+            fetcher,
+            on_imported,
+            return_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Count a JumpServer import and say what it added. A write that failed
+    /// has said so already; success is not claimed on top of it.
+    fn jumpserver_imported(
+        &mut self,
+        outcome: JumpServerOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome.hosts == 0 {
+            return;
+        }
+        self.count(Counter::ImportJumpServer);
+        if outcome.failed {
+            return;
+        }
+        window.push_notification(
+            Notification::success(tn!("jumpserver.import.done", outcome.hosts))
+                .title(t!("jumpserver.title")),
+            cx,
+        );
     }
 
     /// Where 导入 reads from: tests point it at a temporary directory.

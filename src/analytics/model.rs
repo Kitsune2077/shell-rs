@@ -128,6 +128,8 @@ pub enum Counter {
     ImportXshell,
     ImportMobaXterm,
     ImportSecureCrt,
+    /// Hosts imported from a JumpServer bastion host, once per import.
+    ImportJumpServer,
     /// Hosts exported as an SSH config, once per export.
     ExportSshConfig,
     /// A project's terminal opened from 项目 (not the ones a launch
@@ -136,7 +138,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    pub const ALL: [Counter; 69] = [
+    pub const ALL: [Counter; 70] = [
         Self::Ssh,
         Self::SshJump,
         Self::SshProxy,
@@ -204,6 +206,7 @@ impl Counter {
         Self::ImportXshell,
         Self::ImportMobaXterm,
         Self::ImportSecureCrt,
+        Self::ImportJumpServer,
         Self::ExportSshConfig,
         Self::ProjectTerminal,
     ];
@@ -277,6 +280,7 @@ impl Counter {
             Self::ImportXshell => "import_xshell",
             Self::ImportMobaXterm => "import_mobaxterm",
             Self::ImportSecureCrt => "import_securecrt",
+            Self::ImportJumpServer => "import_jumpserver",
             Self::ExportSshConfig => "export_ssh_config",
             Self::ProjectTerminal => "project_terminal",
         }

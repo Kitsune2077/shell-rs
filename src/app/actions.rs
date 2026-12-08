@@ -51,6 +51,8 @@ gpui_kit::actions!(
         ImportMobaXterm,
         /// Open the import dialog for SecureCRT's sessions.
         ImportSecureCrt,
+        /// Open the import wizard for a JumpServer bastion host's assets.
+        ImportJumpServer,
         /// Save every saved SSH host as an OpenSSH config file.
         ExportSshConfig,
         /// Open a new local login-shell terminal.

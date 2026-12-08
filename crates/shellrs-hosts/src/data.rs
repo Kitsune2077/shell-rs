@@ -17,12 +17,13 @@ use super::{
     AiProvider, AuthKind, BookmarkSide, Credential, CredentialDraft, CredentialId, CredentialKind,
     ForwardDraft, ForwardId, ForwardRule, GroupDraft, GroupId, GroupPathError, GroupPlan, Host,
     HostConnection, HostDatabase, HostDraft, HostGroup, HostId, HostLogin, HostLoginExt, HostNode,
-    HostOs, JumpLogin, LoginRoute, NodeDrop, Protocol, ProxyCommandLogin, ProxyLogin, PublicId,
-    Route, SavedTerminal, SavedTerminalTab, SerialLine, Snippet, SnippetCategory, SnippetScope,
-    StoredData, TelnetLogin, TerminalGroup,
+    HostOs, JumpLogin, JumpServerAccess, JumpServerServer, LoginRoute, NodeDrop, Protocol,
+    ProxyCommandLogin, ProxyLogin, PublicId, Route, SavedTerminal, SavedTerminalTab, SerialLine,
+    Snippet, SnippetCategory, SnippetScope, StoredData, TelnetLogin, TerminalGroup,
 };
 
 mod ai_providers;
+mod jumpserver_servers;
 mod saved_terminals;
 mod snippets;
 mod sync;
@@ -102,6 +103,9 @@ pub struct HostData {
     /// The AI assistant's model services, in list order.
     ai_providers: Vec<AiProvider>,
     next_ai_provider_id: u64,
+    /// The JumpServer sources hosts are entered through, in list order.
+    jumpserver_servers: Vec<JumpServerServer>,
+    next_jumpserver_server_id: u64,
     /// 项目's groups and the local terminals in them, each in the order
     /// made.
     terminal_groups: Vec<TerminalGroup>,
@@ -205,6 +209,9 @@ pub enum Change {
     NewAiProvider,
     SaveAiProvider,
     DeleteAiProvider,
+    NewJumpServerServer,
+    SaveJumpServerServer,
+    DeleteJumpServerServer,
     NewTerminalGroup,
     SaveTerminalGroup,
     DeleteTerminalGroup,
@@ -390,6 +397,8 @@ impl HostData {
             next_snippet_category_id: 1,
             ai_providers: Vec::new(),
             next_ai_provider_id: 1,
+            jumpserver_servers: Vec::new(),
+            next_jumpserver_server_id: 1,
             terminal_groups: Vec::new(),
             next_terminal_group_id: 1,
             saved_terminals: Vec::new(),
@@ -481,6 +490,7 @@ impl HostData {
             secret_edits,
             sync_pending,
             ai_providers,
+            jumpserver_servers,
             legacy_servers,
         } = database.load()?;
         let sync_state = database.sync_state()?;
@@ -519,6 +529,13 @@ impl HostData {
                 + 1,
             next_ai_provider_id: ai_providers.iter().map(|p| p.id.0).max().unwrap_or(0) + 1,
             ai_providers,
+            next_jumpserver_server_id: jumpserver_servers
+                .iter()
+                .map(|server| server.id.0)
+                .max()
+                .unwrap_or(0)
+                + 1,
+            jumpserver_servers,
             next_terminal_group_id: terminal_groups.iter().map(|g| g.id.0).max().unwrap_or(0) + 1,
             next_saved_terminal_id: saved_terminals.iter().map(|t| t.id.0).max().unwrap_or(0) + 1,
             forwards,
@@ -1583,6 +1600,9 @@ impl HostData {
                                     Route::ProxyCommand(proxy) => {
                                         LoginRoute::ProxyCommand(ProxyCommandLogin::from(proxy))
                                     }
+                                    // A first hop behind a bastion is minted
+                                    // there, as the way itself is.
+                                    Route::JumpServer(_) => self.route_login(&host.route),
                                     Route::Direct | Route::Jump(_) => LoginRoute::Direct,
                                 };
                             }
@@ -1597,6 +1617,10 @@ impl HostData {
             ),
             Route::Proxy(proxy) => LoginRoute::Proxy(ProxyLogin::from(proxy)),
             Route::ProxyCommand(proxy) => LoginRoute::ProxyCommand(ProxyCommandLogin::from(proxy)),
+            Route::JumpServer(jump) => LoginRoute::JumpServer(match self.jumpserver_login(jump) {
+                Some(login) => JumpServerAccess::Bastion(Box::new(login)),
+                None => JumpServerAccess::SourceGone,
+            }),
         }
     }
 

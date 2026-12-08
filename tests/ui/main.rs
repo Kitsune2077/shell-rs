@@ -23,6 +23,7 @@ mod history;
 mod host_dialog;
 mod host_import;
 mod host_tree;
+mod jumpserver_import;
 mod kubernetes;
 mod monitor;
 mod netstat;

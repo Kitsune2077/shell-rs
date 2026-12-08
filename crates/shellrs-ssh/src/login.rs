@@ -24,6 +24,11 @@ pub enum LoginMethod {
     Key,
     /// Only the SSH agent's keys.
     Agent,
+    /// Nothing but the server's own `none` method, which alone decides: a
+    /// JumpServer connection token is the whole credential, and it is in
+    /// the user name. If the server wants anything else the login is
+    /// refused, never answered with a key or a password.
+    None,
 }
 
 /// Everything a login needs. Two equal values log in the same way, which is
@@ -108,6 +113,22 @@ impl HostLogin {
     pub fn endpoint(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
+
+    /// Whether the way there goes through a JumpServer bastion host.
+    pub fn behind_jumpserver(&self) -> bool {
+        matches!(self.route, LoginRoute::JumpServer(_))
+    }
+
+    /// The same login, as an SFTP client's: its bastion route mints an
+    /// `sftp` token rather than an `ssh` one. Every other login is itself,
+    /// for an SFTP client asks for the same things a terminal does.
+    pub fn as_sftp(&self) -> Self {
+        let mut login = self.clone();
+        if let LoginRoute::JumpServer(JumpServerAccess::Bastion(jump)) = &mut login.route {
+            jump.as_mut().sftp = true;
+        }
+        login
+    }
 }
 
 /// How a connection reaches a host, with every jump host's login looked up.
@@ -123,6 +144,64 @@ pub enum LoginRoute {
     /// Through a `ProxyCommand`: an external process whose stdin and stdout
     /// carry the connection's bytes.
     ProxyCommand(ProxyCommandLogin),
+    /// Through a JumpServer bastion host: the connection mints a
+    /// short-lived connection token from the bastion's API, then logs in at
+    /// the bastion's terminal port as the token. The asset's own
+    /// credentials never leave the bastion.
+    JumpServer(JumpServerAccess),
+}
+
+/// The way through a JumpServer bastion: the bastion to mint tokens at, or
+/// the news that the source naming it is gone, so the host fails to
+/// connect saying so rather than quietly going direct to the asset.
+/// Boxed: the login is large, and most routes are not one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpServerAccess {
+    Bastion(Box<JumpServerLogin>),
+    /// The source the host names has been deleted.
+    SourceGone,
+}
+
+/// The JumpServer bastion host a connection mints its token at: the
+/// server, the organization, and what to authenticate the API with. The
+/// asset and account name the session the token opens; `host` and
+/// [`Self::terminal_port`] are where the SSH client dials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpServerLogin {
+    /// The bastion's API address, as the source saved it, such as
+    /// `https://jms.example.com`.
+    pub base_url: String,
+    /// The host the SSH connection dials: the base URL's own host name.
+    pub host: String,
+    /// The bastion's terminal port (koko), 2222 as JumpServer sets it up.
+    pub terminal_port: u16,
+    /// The organization the asset and account live in, or `None` for the
+    /// account's own default.
+    pub org: Option<String>,
+    /// The asset to enter, by its id at the bastion, a UUID.
+    pub asset: String,
+    /// The account to enter with, by its id; the bastion's `@USER` uses the
+    /// user's own credential.
+    pub account: String,
+    /// Whether the session is an SFTP client's (a `sftp` protocol token),
+    /// rather than a terminal's `ssh` one.
+    pub sftp: bool,
+    /// How the client authenticates to the bastion's API.
+    pub auth: JumpServerAuth,
+    /// Where the bastion's secret is kept: the password's, or the AccessKey
+    /// secret's.
+    pub secret: SecretRef,
+}
+
+/// How a JumpServer source authenticates its API calls. The secret itself
+/// stays in the keychain, named by [`JumpServerLogin::secret`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpServerAuth {
+    /// The user's password, exchanged for a Bearer token. An account that
+    /// wants a one-time code cannot work this way.
+    Password { username: String },
+    /// An AccessKey from the user's profile page; every request is signed.
+    AccessKey { id: String },
 }
 
 impl LoginRoute {

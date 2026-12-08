@@ -1,0 +1,467 @@
+//! Every request against a hand-rolled HTTP stub on this machine, and the
+//! signature computed again the way the docs spell it.
+
+use super::*;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+/// One request the stub received.
+#[derive(Clone, Debug)]
+struct Recorded {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Recorded {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A one-connection-at-a-time HTTP server that answers from `respond` and
+/// keeps what it received.
+struct Stub {
+    url: String,
+    requests: mpsc::Receiver<Recorded>,
+    _handle: JoinHandle<()>,
+}
+
+impl Stub {
+    fn start(respond: impl Fn(&Recorded) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, requests) = mpsc::channel();
+        let respond = Arc::new(respond);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let Some(recorded) = read_request(&mut stream) else {
+                    continue;
+                };
+                let (status, body) = respond(&recorded);
+                let _ = sender.send(recorded);
+                write_response(&mut stream, status, &body);
+            }
+        });
+        Self {
+            url: format!("http://{address}"),
+            requests,
+            _handle: handle,
+        }
+    }
+
+    fn received(&self) -> Recorded {
+        self.requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the stub received a request")
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(_) => break,
+        }
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let split = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buffer[..split]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(field, value)| (field.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let content_length: usize = headers
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[split + 4..].to_vec();
+    while body.len() < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => body.extend_from_slice(&chunk[..read]),
+            Err(_) => break,
+        }
+    }
+    Some(Recorded {
+        method,
+        target,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+fn key_client(url: &str) -> JumpServerClient {
+    let mut client = JumpServerClient::new(url, "ShellRS test").unwrap();
+    client.set_auth(Auth::AccessKey {
+        id: "9d24b7e8-39d2-4f5a-8bd1-66e5a5c73f01".into(),
+        secret: Zeroizing::new("the-secret".into()),
+    });
+    client
+}
+
+#[test]
+fn a_bad_address_is_refused_before_any_request() {
+    for url in ["", "not a url", "ftp://jms.example.com"] {
+        assert!(
+            matches!(
+                JumpServerClient::new(url, "ShellRS test"),
+                Err(Error::BadUrl(_))
+            ),
+            "{url:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_access_key_request_is_signed_the_way_the_docs_spell_it() {
+    let stub = Stub::start(|_| (200, "{\"results\": [], \"count\": 0}".into()));
+    let client = key_client(&stub.url);
+    client.verify().await.unwrap();
+    let recorded = stub.received();
+    let authorization = recorded
+        .header("authorization")
+        .expect("signed")
+        .to_string();
+    assert!(authorization.starts_with("Signature keyId=\"9d24b7e8-39d2-4f5a-8bd1-66e5a5c73f01\","));
+    assert!(authorization.contains("algorithm=\"hmac-sha256\""));
+    assert!(authorization.contains("headers=\"(request-target) accept date\""));
+    let signature = authorization
+        .rsplit("signature=\"")
+        .next()
+        .unwrap()
+        .trim_end_matches('"');
+    // The signing string, spelled out again: the request target, the
+    // accept header and the date, each `name: value`, joined by newlines.
+    let date = recorded.header("date").expect("a date header").to_string();
+    httpdate::parse_http_date(&date).expect("an RFC 7231 date");
+    let signing = format!(
+        "(request-target): get {}\naccept: application/json\ndate: {date}",
+        recorded.target
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"the-secret").unwrap();
+    mac.update(signing.as_bytes());
+    assert_eq!(signature, BASE64.encode(mac.finalize().into_bytes()));
+    // The signature is not the only thing: the accept header the signature
+    // covers is really sent.
+    assert_eq!(recorded.header("accept"), Some("application/json"));
+}
+
+#[tokio::test]
+async fn the_organization_header_rides_along_only_when_set() {
+    let stub = Stub::start(|_| (200, "{\"results\": [], \"count\": 0}".into()));
+    let mut client = key_client(&stub.url);
+    client.set_org(Some("机房的组织 id".into()));
+    client.verify().await.unwrap();
+    assert_eq!(
+        stub.received().header("x-jms-org"),
+        Some("机房的组织 id"),
+        "the header selects the organization"
+    );
+
+    let stub = Stub::start(|_| (200, "{\"results\": [], \"count\": 0}".into()));
+    let client = key_client(&stub.url);
+    client.verify().await.unwrap();
+    assert_eq!(stub.received().header("x-jms-org"), None);
+}
+
+#[tokio::test]
+async fn a_path_under_the_server_is_kept() {
+    let stub = Stub::start(|_| (200, "{\"results\": [], \"count\": 0}".into()));
+    let client = key_client(&format!("{}/jumpserver/", stub.url));
+    client.verify().await.unwrap();
+    assert_eq!(
+        stub.received().target,
+        "/jumpserver/api/v1/perms/users/self/assets/?limit=1&offset=0"
+    );
+}
+
+#[tokio::test]
+async fn lists_are_followed_through_their_pages() {
+    let assets = r#"[
+        {"id": "a1", "name": "web", "address": "10.0.0.1"},
+        {"id": "a2", "name": "db", "address": "10.0.0.2", "is_active": false}
+    ]"#;
+    let stub = Stub::start(move |recorded| {
+        if recorded.target.contains("offset=0") {
+            (
+                200,
+                format!(
+                    r#"{{"count": 3, "next": "http://next/api/v1/perms/users/self/assets/?limit=200&offset=2", "results": {assets}}}"#
+                ),
+            )
+        } else {
+            (
+                200,
+                r#"{"count": 3, "next": null, "results": [{"id": "a3", "name": "cache", "address": "10.0.0.3"}]}"#.into(),
+            )
+        }
+    });
+    let client = key_client(&stub.url);
+    let assets = client.assets().await.unwrap();
+    assert_eq!(assets.len(), 3);
+    assert_eq!(assets[2].id, "a3");
+    assert!(!assets[1].is_active);
+}
+
+#[tokio::test]
+async fn an_endpoint_that_answers_a_plain_array_is_read_as_one_page() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            r#"[{"id": "org-1", "name": "默认组织"}, {"id": "org-2", "name": "生产"}]"#.into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let orgs = client.orgs().await.unwrap();
+    assert_eq!(orgs.len(), 2);
+    assert_eq!(orgs[1].name, "生产");
+}
+
+#[tokio::test]
+async fn an_asset_detail_names_protocols_and_accounts() {
+    let stub = Stub::start(|recorded| {
+        assert!(recorded.target.contains("/assets/asset-1/"));
+        (
+            200,
+            r#"{
+                "id": "asset-1", "name": "web",
+                "permed_protocols": [{"name": "ssh", "port": 2222}, {"name": "sftp", "port": 22}],
+                "permed_accounts": [
+                    {"id": "acc-1", "name": "root", "username": "root", "secret_type": "password"},
+                    {"id": "acc-2", "name": "deploy key", "secret_type": "ssh_key"}
+                ]
+            }"#
+            .into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let detail = client.asset_detail("asset-1").await.unwrap();
+    assert_eq!(detail.ssh_port(), Some(2222));
+    assert_eq!(detail.accounts.len(), 2);
+    assert_eq!(detail.accounts[1].username, "");
+}
+
+#[tokio::test]
+async fn an_asset_detail_falls_back_to_the_plain_field_names() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            r#"{
+                "id": "asset-1",
+                "protocols": [{"name": "SSH"}],
+                "accounts": [{"id": "acc-1", "username": "root"}]
+            }"#
+            .into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let detail = client.asset_detail("asset-1").await.unwrap();
+    assert_eq!(detail.ssh_port(), Some(22), "a protocol without a port");
+    assert_eq!(detail.accounts[0].id, "acc-1");
+}
+
+#[tokio::test]
+async fn a_connection_token_is_minted_with_its_protocol() {
+    for (protocol, spelling) in [(ProtocolKind::Ssh, "ssh"), (ProtocolKind::Sftp, "sftp")] {
+        let spelling = spelling.to_string();
+        let served = spelling.clone();
+        let stub = Stub::start(move |recorded| {
+            assert_eq!(recorded.method, "POST");
+            assert!(
+                recorded
+                    .target
+                    .ends_with("/api/v1/authentication/connection-token/")
+            );
+            (
+                200,
+                format!(
+                    r#"{{"id": "token-{served}", "asset": "a1", "account": "acc-1", "protocol": "{served}"}}"#,
+                ),
+            )
+        });
+        let client = key_client(&stub.url);
+        let token = client
+            .create_connection_token("a1", "acc-1", protocol)
+            .await
+            .unwrap();
+        assert_eq!(token, format!("token-{spelling}"));
+        let body: Value = serde_json::from_str(&stub.received().body).unwrap();
+        assert_eq!(body["asset"], "a1");
+        assert_eq!(body["account"], "acc-1");
+        assert_eq!(body["protocol"], spelling.as_str());
+    }
+}
+
+#[tokio::test]
+async fn a_password_logs_in_and_rides_as_a_bearer() {
+    let stub = Stub::start(|recorded| {
+        if recorded.target.ends_with("/authentication/auth/") {
+            assert_eq!(recorded.method, "POST");
+            let body: Value = serde_json::from_str(&recorded.body).unwrap();
+            assert_eq!(body["username"], "admin");
+            assert_eq!(body["password"], "the-password");
+            (
+                200,
+                r#"{"token": "bearer-token-1", "keyword": "Bearer", "date_expired": "2026-12-09 14:00:00 +0800"}"#.into(),
+            )
+        } else {
+            assert_eq!(
+                recorded.header("authorization"),
+                Some("Bearer bearer-token-1")
+            );
+            (200, "{\"results\": [], \"count\": 0}".into())
+        }
+    });
+    let mut client = JumpServerClient::new(&stub.url, "ShellRS test").unwrap();
+    client.set_auth(Auth::Password {
+        username: "admin".into(),
+        password: Zeroizing::new("the-password".into()),
+    });
+    client.verify().await.unwrap();
+    client.verify().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_bearer_logs_in_once_more() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    let logins = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let stub = Stub::start(move |recorded| {
+        if recorded.target.ends_with("/authentication/auth/") {
+            let login = logins.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            (
+                200,
+                format!(r#"{{"token": "bearer-{login}", "keyword": "Bearer"}}"#),
+            )
+        } else {
+            let get = gets.fetch_add(1, AtomicOrdering::SeqCst);
+            if get == 0 {
+                // The token the client just cached is already stale.
+                (401, "{\"detail\": \"token expired\"}".into())
+            } else {
+                assert_eq!(recorded.header("authorization"), Some("Bearer bearer-2"));
+                (200, "{\"results\": [], \"count\": 0}".into())
+            }
+        }
+    });
+    let mut client = JumpServerClient::new(&stub.url, "ShellRS test").unwrap();
+    client.set_auth(Auth::Password {
+        username: "admin".into(),
+        password: Zeroizing::new("the-password".into()),
+    });
+    client.verify().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_password_says_what_the_server_said() {
+    let stub = Stub::start(|_| {
+        (
+            400,
+            r#"{"error": "passwd_invalid", "msg": "用户名或密码不正确"}"#.into(),
+        )
+    });
+    let mut client = JumpServerClient::new(&stub.url, "ShellRS test").unwrap();
+    client.set_auth(Auth::Password {
+        username: "admin".into(),
+        password: Zeroizing::new("wrong".into()),
+    });
+    let error = client.verify().await.unwrap_err();
+    assert!(
+        matches!(error, Error::AuthFailed { ref message } if message == "用户名或密码不正确"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_account_with_mfa_is_told_apart_from_a_bad_password() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            r#"{"error": "mfa_required", "msg": "请输入 MFA 验证码", "data": {"choices": ["Google Authenticator (OTP)"]}}"#.into(),
+        )
+    });
+    let mut client = JumpServerClient::new(&stub.url, "ShellRS test").unwrap();
+    client.set_auth(Auth::Password {
+        username: "admin".into(),
+        password: Zeroizing::new("right-but-mfa".into()),
+    });
+    assert!(matches!(client.verify().await, Err(Error::MfaRequired)));
+}
+
+#[tokio::test]
+async fn statuses_become_the_errors_they_mean() {
+    for (status, expected) in [
+        (403, "permission"),
+        (404, "not found"),
+        (429, "rate limited"),
+        (500, "bad response"),
+    ] {
+        let expected = expected.to_string();
+        let stub = Stub::start(move |_| (status, "{\"detail\": \"no\"}".into()));
+        let client = key_client(&stub.url);
+        let error = client.verify().await.unwrap_err().to_string();
+        assert!(error.contains(&expected), "{status}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_permission_denied_keeps_the_servers_words() {
+    let stub = Stub::start(|_| {
+        (
+            403,
+            r#"{"detail": "该资产不存在", "msg": "no asset"}"#.into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let error = client.asset_detail("gone").await.unwrap_err();
+    assert!(
+        matches!(error, Error::PermissionDenied { ref message } if message.contains("no asset")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn debug_never_shows_a_secret() {
+    let auth = Auth::Password {
+        username: "admin".into(),
+        password: Zeroizing::new("hunter2".into()),
+    };
+    let shown = format!("{auth:?}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    let auth = Auth::AccessKey {
+        id: "key-id".into(),
+        secret: Zeroizing::new("hunter3".into()),
+    };
+    let shown = format!("{auth:?}");
+    assert!(!shown.contains("hunter3"), "{shown}");
+}

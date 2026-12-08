@@ -24,10 +24,10 @@ use crate::app::{
     CatalogIcon, CollapseAllGroups, CollapseSelectedGroup, ConnectGroup, ConnectHost,
     ConnectSelected, CopyHostAddress, CopyHostId, DeleteGroup, DeleteHost, DuplicateHost, EditHost,
     ExpandAllGroups, ExpandSelectedGroup, ExportGroupSshConfig, ExportSshConfig,
-    HOST_PANEL_CONTEXT, HOST_TREE_CONTEXT, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt,
-    ImportSshConfig, ImportTabby, ImportXshell, MoveHostNode, NewChildGroup, NewGroup, NewHost,
-    NewHostInGroup, OpenExplorer, RenameGroup, SelectNextHostRow, SelectPreviousHostRow,
-    ToggleHostDetails,
+    HOST_PANEL_CONTEXT, HOST_TREE_CONTEXT, ImportJumpServer, ImportKnownHosts, ImportMobaXterm,
+    ImportSecureCrt, ImportSshConfig, ImportTabby, ImportXshell, MoveHostNode, NewChildGroup,
+    NewGroup, NewHost, NewHostInGroup, OpenExplorer, RenameGroup, SelectNextHostRow,
+    SelectPreviousHostRow, ToggleHostDetails,
 };
 
 use crate::i18n::{UiLocale, t, tn};
@@ -1342,6 +1342,12 @@ pub fn import_export_menu_items(menu: PopupMenu) -> PopupMenu {
         t!("host.menu.import_securecrt"),
         import,
         Box::new(ImportSecureCrt),
+    );
+    let menu = item(
+        menu,
+        t!("host.menu.import_jumpserver"),
+        import,
+        Box::new(ImportJumpServer),
     );
     item(
         menu.separator(),
