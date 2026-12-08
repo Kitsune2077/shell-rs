@@ -8,6 +8,7 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 
 ### Added
 
+- Import from JumpServer, the open-source bastion host (3 and 4, Community Edition): in the host list’s “…” menu, sign in to the bastion with an account password or an API key (AccessKey), pick the organization when the account has several, and preview the assets and accounts you may use — grouped by the bastion’s asset tree — before importing the chosen ones. A double-click then opens a terminal through the bastion, and SFTP and the external CLI work as for any host: every connection mints a one-time token at the bastion, so the assets’ own credentials never leave it, and each session is audited there. An account with MFA uses an API key. Imported hosts don’t sync between devices.
 - Hosts have an “Encoding” setting under “Advanced”: UTF-8 (the default), GBK, Big5, Shift_JIS or EUC-JP. On older servers and devices whose system isn’t in UTF-8, text in the terminal no longer comes out garbled, and what you type reaches them correctly. SSH, Telnet and serial hosts all have it. ([#117](https://github.com/since2006/shell-rs/issues/117))
 
 ### Improved
