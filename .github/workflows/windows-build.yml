@@ -91,6 +91,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          # A version with a dash is a pre-release, as in release.yml.
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "ShellRS $VERSION (Windows)" \
-            --notes "Windows installer and portable zip for $VERSION, built by the windows-build workflow."
+            --notes "Windows installer and portable zip for $VERSION, built by the windows-build workflow." \
+            $prerelease
