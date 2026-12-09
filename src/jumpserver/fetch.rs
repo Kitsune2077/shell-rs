@@ -4,12 +4,23 @@
 //! through it in one piece, already resolved from the form or the
 //! keychain.
 
+use std::time::Duration;
+
 use async_channel::Sender;
 use futures::future::{BoxFuture, FutureExt as _};
 use shellrs_jumpserver::{Asset, Org};
 use zeroize::Zeroizing;
 
 use super::describe::FetchError;
+
+/// How many asset details are read at once. Each is a request of its own
+/// to a bastion that may be far away or slow, so a few are kept in the
+/// air; not so many that a small server is asked to do more than it can.
+const DETAILS_AT_ONCE: usize = 8;
+
+/// The node tree only names the groups: it is given this long beside the
+/// details, and the read carries on without it.
+const NODES_BUDGET: Duration = Duration::from_secs(30);
 
 /// Run `future` on a runtime of its own, on the calling thread: the
 /// wizard runs on the app's background executor, which is not Tokio, and
@@ -95,7 +106,13 @@ pub struct AssetRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRow {
-    pub account_id: String,
+    /// The account's id at the bastion.
+    pub id: String,
+    /// What a connection token names it by: the bastion's alias for the
+    /// account, which is its id on JumpServer 5 and its username on 3.
+    /// The imported host keeps this, because it is what a connection
+    /// sends.
+    pub alias: String,
     pub username: String,
 }
 
@@ -107,12 +124,25 @@ pub struct OrgNode {
     pub path: String,
 }
 
+/// How far one read has come, for the dialog's loading page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The asset list itself is being read.
+    List,
+    /// `done` of `total` assets have had their detail (port, accounts)
+    /// read.
+    Details { done: usize, total: usize },
+}
+
 /// Everything one organization gave: its nodes, for the groups, and its
 /// assets with their accounts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fetched {
     pub nodes: Vec<OrgNode>,
     pub assets: Vec<AssetRow>,
+    /// Assets whose detail could not be read: they are not in `assets`,
+    /// and the dialog says so rather than quietly offering fewer hosts.
+    pub failed: usize,
 }
 
 /// The asset's SSH port: the `ssh` protocol's own, or SSH's usual one
@@ -133,12 +163,12 @@ pub trait JumpServerFetch: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>>;
 
     /// The nodes and assets of the credentials' organization. Progress
-    /// lines (`127 / 534`) go to `progress` as they happen; the channel
-    /// closing never fails the fetch.
+    /// goes to `progress` as it happens; the channel closing never fails
+    /// the fetch.
     fn fetch(
         &self,
         credentials: Credentials,
-        progress: Sender<String>,
+        progress: Sender<Reading>,
     ) -> BoxFuture<'static, Result<Fetched, FetchError>>;
 }
 
@@ -169,27 +199,35 @@ impl JumpServerFetch for ApiFetch {
     fn fetch(
         &self,
         credentials: Credentials,
-        progress: Sender<String>,
+        progress: Sender<Reading>,
     ) -> BoxFuture<'static, Result<Fetched, FetchError>> {
         async move {
             let client = client(&credentials)?;
             block_on(async move {
                 use futures::StreamExt as _;
-                let nodes = client
-                    .nodes()
-                    .await
-                    .map_err(super::describe::api_error)?
-                    .into_iter()
-                    .map(|node| OrgNode {
-                        path: node.path(),
-                        id: node.id,
-                    })
-                    .collect();
+                let _ = progress.try_send(Reading::List);
                 let assets = client.assets().await.map_err(super::describe::api_error)?;
+                let total = assets.len();
+                let _ = progress.try_send(Reading::Details { done: 0, total });
+                // The node tree only names the groups; older servers
+                // rebuild it slowly, so it reads alongside the details and
+                // anything but an answer costs only the suggested group
+                // paths, never the import.
+                let nodes = async {
+                    match tokio::time::timeout(NODES_BUDGET, client.nodes()).await {
+                        Ok(Ok(nodes)) => nodes
+                            .into_iter()
+                            .map(|node| OrgNode {
+                                path: node.path(),
+                                id: node.id,
+                            })
+                            .collect::<Vec<OrgNode>>(),
+                        _ => Vec::new(),
+                    }
+                };
                 // The list names no ports and no accounts: each asset's
                 // detail does. A few at a time, and each one that lands
                 // told as it did.
-                let total = assets.len();
                 let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let details = futures::stream::iter(assets.into_iter().map(|asset| {
                     let client = &client;
@@ -201,30 +239,39 @@ impl JumpServerFetch for ApiFetch {
                             .await
                             .map_err(super::describe::api_error);
                         let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        let _ = progress.try_send(format!("{finished} / {total}"));
+                        let _ = progress.try_send(Reading::Details {
+                            done: finished,
+                            total,
+                        });
                         (asset, detail)
                     }
                 }))
-                .buffer_unordered(4)
-                .collect::<Vec<_>>()
-                .await;
+                .buffer_unordered(DETAILS_AT_ONCE)
+                .collect::<Vec<_>>();
+                let (nodes, details) = futures::join!(nodes, details);
                 let mut rows = Vec::new();
                 let mut failed = 0usize;
+                let mut first_error: Option<FetchError> = None;
                 for (asset, detail) in details {
-                    let Ok(detail) = detail else {
-                        failed += 1;
-                        continue;
-                    };
-                    rows.push(asset_row(&asset, &detail));
+                    match detail {
+                        Ok(detail) => rows.push(asset_row(&asset, &detail)),
+                        Err(error) => {
+                            failed += 1;
+                            first_error.get_or_insert(error);
+                        }
+                    }
                 }
-                if failed > 0 && rows.is_empty() {
-                    return Err(FetchError::Unreachable {
-                        message: String::new(),
-                    });
+                if rows.is_empty() {
+                    // No row at all: say why, rather than open an empty
+                    // preview.
+                    if let Some(error) = first_error {
+                        return Err(error);
+                    }
                 }
                 Ok(Fetched {
                     nodes,
                     assets: rows,
+                    failed,
                 })
             })
         }
@@ -257,7 +304,8 @@ fn asset_row(asset: &Asset, detail: &shellrs_jumpserver::AssetDetail) -> AssetRo
         .accounts
         .iter()
         .map(|account| AccountRow {
-            account_id: account.id.clone(),
+            id: account.id.clone(),
+            alias: account.token_name().to_string(),
             username: if account.username.trim().is_empty() {
                 account.name.clone()
             } else {
@@ -267,7 +315,8 @@ fn asset_row(asset: &Asset, detail: &shellrs_jumpserver::AssetDetail) -> AssetRo
         .collect();
     if accounts.is_empty() {
         accounts.push(AccountRow {
-            account_id: "@USER".into(),
+            id: "@USER".into(),
+            alias: "@USER".into(),
             username: String::new(),
         });
     }
@@ -313,12 +362,40 @@ mod tests {
         };
         let row = asset_row(&asset, &detail);
         assert_eq!(row.accounts.len(), 1);
-        assert_eq!(row.accounts[0].account_id, "@USER");
+        assert_eq!(row.accounts[0].alias, "@USER");
         assert_eq!(row.name, "10.0.0.9", "an unnamed asset is its address");
         assert_eq!(
             row.ssh_port,
             Some(22),
             "no protocol named: SSH's usual port"
         );
+    }
+
+    #[test]
+    fn an_account_keeps_the_name_a_connection_token_takes() {
+        // JumpServer 3 aliases an account by its username, 5 by its id:
+        // the row keeps both, and the alias is what a token names.
+        let asset = Asset {
+            id: "a1".into(),
+            name: "web-01".into(),
+            address: "10.0.0.9".into(),
+            platform: None,
+            nodes: Vec::new(),
+            is_active: true,
+        };
+        let detail = shellrs_jumpserver::AssetDetail {
+            protocols: Vec::new(),
+            accounts: vec![shellrs_jumpserver::Account {
+                id: "acc-1".into(),
+                name: "root".into(),
+                username: "root".into(),
+                alias: "root".into(),
+                secret_type: None,
+            }],
+        };
+        let row = asset_row(&asset, &detail);
+        assert_eq!(row.accounts[0].id, "acc-1");
+        assert_eq!(row.accounts[0].alias, "root");
+        assert_eq!(row.accounts[0].username, "root");
     }
 }

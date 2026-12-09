@@ -5,7 +5,7 @@ sidebar:
   order: 75
 ---
 
-ShellRS can read assets from a [JumpServer](https://github.com/jumpserver/jumpserver) bastion and add them, with their accounts, as saved hosts: a double-click opens a terminal through the bastion, and SFTP and the external CLI work as they do for any host. Every connection mints a one-time token at the bastion, so the assets' own credentials stay there, and every session is audited there. JumpServer 3 and 4, Community Edition, work the same.
+ShellRS can read assets from a [JumpServer](https://github.com/jumpserver/jumpserver) bastion and add them, with their accounts, as saved hosts: a double-click opens a terminal through the bastion, and SFTP and the external CLI work as they do for any host. Every connection mints a one-time token at the bastion, so the assets' own credentials stay there, and every session is audited there. Community Edition works: verified on 3.10.24 and 5.2.1, and 4.x speaks the same API.
 
 This is not [Opening from a bastion host](opening-from-a-bastion-host.md): there the bastion launches ShellRS with an `ssh://` link; here ShellRS itself reads the bastion's API.
 
@@ -30,7 +30,7 @@ A refused login says why — a wrong password, a locked account, a deleted Acces
 
 ## Organizations
 
-When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked, and neither is one whose role may not list organizations: the wizard reads the account's own (current) organization, as the web UI does. The bastion's system organization (SYSTEM) is neither listed nor imported.
+When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked: the read names that organization in every request. Neither is one whose role may not list organizations: the wizard reads the account's own (current) organization, as the web UI does. Only the builtin system organization (SYSTEM) is left out; the builtin Default one holds assets and is offered like any other.
 
 ## Choosing the assets
 
@@ -41,6 +41,8 @@ The read shows a table of 名称 / 分组 / 地址 / 端口 / 账号 / 状态:
 - **Port** is the asset's SSH port.
 - **已导入 / Imported already** rows are greyed and cannot be ticked: that asset and account of this bastion has been imported before.
 - Assets with no SSH protocol (database- or RDP-only machines) are left out.
+
+A big organization takes a while: the table says 正在读取有权限的资产列表… (reading the permitted asset list) and then 正在读取资产 12 / 534… (reading the assets). Each asset's port and accounts come from its own detail, a few read at a time; if some cannot be read (a timeout, an asset removed meanwhile) the table says how many and lists the rest. Closing the dialog stops the read, and every request has a timeout, so a bastion that stops answering never leaves the page spinning.
 
 Choose **Import** and the hosts are made, with one JumpServer source and its password or Access Key kept in the system keychain.
 
@@ -59,4 +61,5 @@ Choose **Import** and the hosts are made, with one JumpServer source and its pas
 - **Not synced**: hosts entered through a bastion do not travel between devices; import them on each computer.
 - **`exec --terminal` works**; a plain `exec` that the bastion's command filter holds back can be run there instead.
 - An account can import only the organization it can read; pick another and run the wizard again for that one.
+- With thousands of assets on a slow bastion the read takes minutes; the progress shows how far it is. Closing the dialog stops it, and importing again greys out the rows already imported.
 - Assets deleted or re-permissioned on the bastion do not update the imported hosts by themselves: import again — imported rows are greyed, and new ones are added.

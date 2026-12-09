@@ -35,7 +35,9 @@ use crate::i18n::{UiLocale, t, tn};
 use crate::shared::{dismiss_form_error, form_error_notification};
 
 use super::describe::FetchError;
-use super::fetch::{AccountRow, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice};
+use super::fetch::{
+    AccountRow, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice, Reading,
+};
 
 /// What an import added, for the workspace to count and report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +105,8 @@ pub struct JumpServerDialog {
     fetcher: Arc<dyn JumpServerFetch>,
     step: Step,
     working: Option<Working>,
-    /// What the read of the assets has got to so far, `12 / 534`.
-    progress: Option<String>,
+    /// How far the read of the assets has come: the list, then `12 / 534`.
+    progress: Option<Reading>,
     /// What went wrong, said under the form.
     error: Option<SharedString>,
     /// The saved sources, by id, as the 源 field offers them; the new one
@@ -342,19 +344,25 @@ impl JumpServerDialog {
             Err(error) => self.error = Some(error.message()),
             Ok(orgs) => {
                 self.orgs = orgs.clone();
-                match orgs.len() {
-                    // The bastion said nothing of organizations, or the
-                    // account has the one: it serves, read on.
-                    0 | 1 => self.read_assets(cx),
-                    _ => {
-                        let labels: Vec<SharedString> = orgs
-                            .iter()
-                            .map(|org| SharedString::from(org.name.clone()))
-                            .collect();
-                        self.org.update(cx, |select, cx| {
-                            select.set_items(labels, window, cx);
-                            select.set_selected_index(Some(IndexPath::new(0)), window, cx);
-                        });
+                if orgs.is_empty() {
+                    // The bastion named no organization this account can
+                    // see: the session's own serves, read on.
+                    self.read_assets(cx);
+                } else {
+                    let labels: Vec<SharedString> = orgs
+                        .iter()
+                        .map(|org| SharedString::from(org.name.clone()))
+                        .collect();
+                    self.org.update(cx, |select, cx| {
+                        select.set_items(labels, window, cx);
+                        select.set_selected_index(Some(IndexPath::new(0)), window, cx);
+                    });
+                    if orgs.len() == 1 {
+                        // One serves: asking is pointless, and naming it
+                        // makes the requests land in it rather than in
+                        // whatever organization the session defaults to.
+                        self.read_assets(cx);
+                    } else {
                         self.step = Step::Orgs;
                     }
                 }
@@ -373,13 +381,19 @@ impl JumpServerDialog {
         self.progress = None;
         self.error = None;
         let fetcher = self.fetcher.clone();
-        let (progress, lines) = async_channel::bounded::<String>(64);
+        let (progress, lines) = async_channel::unbounded::<Reading>();
         // Each line the fetch tells lands in the dialog as it lands; the
-        // channel closes when the fetch ends.
+        // channel closes when the fetch ends. Lines that arrive together
+        // are shown as the last of them, so a big organization does not
+        // make a repaint per asset.
         self._reads.push(cx.spawn(async move |this, cx| {
             while let Ok(line) = lines.recv().await {
+                let mut latest = line;
+                while let Ok(next) = lines.try_recv() {
+                    latest = next;
+                }
                 this.update(cx, |this, cx| {
-                    this.progress = Some(line);
+                    this.progress = Some(latest);
                     cx.notify();
                 })
                 .ok();
@@ -425,6 +439,14 @@ impl JumpServerDialog {
                 self.rows = preview_rows(&read, self.store.read(cx), self.server_for_rows(cx));
                 self.editors.clear();
                 self.step = Step::Preview;
+                // Some details could not be read: say so, since those
+                // assets are not in the list to import.
+                if read.failed > 0 {
+                    self.error = Some(t!(
+                        "jumpserver.preview.partial",
+                        count = read.failed.to_string()
+                    ));
+                }
             }
         }
         cx.notify();
@@ -732,7 +754,11 @@ impl JumpServerDialog {
     /// What stands where the rows will be, while they are read.
     fn render_progress(&self, cx: &App) -> impl IntoElement {
         let text = match (&self.progress, self.working) {
-            (Some(progress), _) => t!("jumpserver.preview.counting", progress = progress),
+            (Some(Reading::Details { done, total }), _) => t!(
+                "jumpserver.preview.counting",
+                progress = format!("{done} / {total}")
+            ),
+            (Some(Reading::List), _) => t!("jumpserver.preview.reading_list"),
             _ => t!("jumpserver.preview.loading"),
         };
         h_flex()
@@ -809,7 +835,7 @@ impl JumpServerDialog {
             None => text("jms-group", row.group.clone()),
         };
         let account = if row.account.username.is_empty() {
-            row.account.account_id.clone()
+            row.account.alias.clone()
         } else {
             row.account.username.clone()
         };
@@ -1133,10 +1159,17 @@ fn preview_rows(read: &Fetched, store: &HostStore, server: Option<JumpServerServ
             })
             .collect();
         for row in &mut rows {
+            // A host imported by an earlier version may hold the account's
+            // id where this one holds its alias (or the other way round),
+            // so both spellings count as the same account.
             row.existing = saved.contains(&(
                 server.0,
                 row.asset.asset_id.as_str(),
-                row.account.account_id.as_str(),
+                row.account.alias.as_str(),
+            )) || saved.contains(&(
+                server.0,
+                row.asset.asset_id.as_str(),
+                row.account.id.as_str(),
             ));
             if row.existing {
                 row.selected = false;
@@ -1176,7 +1209,7 @@ fn host_draft(row: &Row, server: JumpServerServerId) -> (HostDraft, String, Opti
     .with_route(Route::JumpServer(JumpServerRoute::new(
         server,
         row.asset.asset_id.clone(),
-        row.account.account_id.clone(),
+        row.account.alias.clone(),
     )));
     draft.shell_only = true;
     let os = row.asset.platform.as_deref().and_then(host_os_of_platform);

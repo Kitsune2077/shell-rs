@@ -24,6 +24,11 @@ pub enum Error {
     /// The asset, node or account is gone.
     #[error("not found")]
     NotFound,
+    /// The bastion did not accept the account a connection token named:
+    /// the account is not one this user may use on that asset (or the
+    /// server calls it by another alias).
+    #[error("account not found: {message}")]
+    AccountInvalid { message: String },
     /// Too many requests; try later.
     #[error("rate limited")]
     RateLimited,
@@ -40,6 +45,7 @@ impl Error {
                 text.clone()
             }
             Error::AuthFailed { message } | Error::PermissionDenied { message } => message.clone(),
+            Error::AccountInvalid { message } => message.clone(),
             Error::MfaRequired => "mfa required".to_string(),
             Error::NotFound => "not found".to_string(),
             Error::RateLimited => "rate limited".to_string(),

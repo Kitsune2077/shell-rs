@@ -450,7 +450,12 @@ impl JumpServerProblem {
                 JumpServerProblem::Auth { message }
             }
             Api::MfaRequired => JumpServerProblem::Mfa,
-            Api::PermissionDenied { message } => JumpServerProblem::Permission { message },
+            // An account the bastion will not take a token for: the source
+            // is reachable and the credentials work, the permission is not
+            // there (or the account is gone from the asset).
+            Api::PermissionDenied { message } | Api::AccountInvalid { message } => {
+                JumpServerProblem::Permission { message }
+            }
             Api::Network(message) | Api::BadResponse { message } => {
                 JumpServerProblem::Unreachable { message }
             }

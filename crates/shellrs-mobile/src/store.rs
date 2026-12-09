@@ -1067,6 +1067,9 @@ impl From<Change> for ChangeKind {
             | Change::NewAiProvider
             | Change::SaveAiProvider
             | Change::DeleteAiProvider
+            | Change::NewJumpServerServer
+            | Change::SaveJumpServerServer
+            | Change::DeleteJumpServerServer
             | Change::Batch => Self::Other,
         }
     }

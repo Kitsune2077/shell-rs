@@ -11,11 +11,25 @@ pub struct Org {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// A system organization (`SYSTEM`), which holds service accounts
-    /// rather than people's assets: the web UI does not offer it, and
-    /// neither does the import.
+    /// A builtin organization — `Default`, `SYSTEM` — as opposed to one a
+    /// person made. The builtin `Default` holds most people's assets, so
+    /// this alone does not make an organization one to skip.
     #[serde(default)]
     pub internal: bool,
+    /// The builtin `Default` organization: where an account lives unless
+    /// it is put in another. Whatever `internal` says, it is a real one.
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+impl Org {
+    /// The builtin `SYSTEM` organization, which holds service accounts
+    /// rather than people's assets: the web UI does not offer it, and
+    /// neither does the import. `Default` is internal too, hence the two
+    /// flags rather than one.
+    pub fn is_system(&self) -> bool {
+        self.internal && !self.is_default
+    }
 }
 
 /// A node (资产树节点). The tree the API returns is flat; a node's place is
@@ -118,8 +132,27 @@ pub struct Account {
     pub name: String,
     #[serde(default)]
     pub username: String,
+    /// What the bastion calls the account when it hands out a connection
+    /// token: its id on JumpServer 5, its username on 3. A virtual account
+    /// (`@USER`) is its own alias everywhere.
+    #[serde(default)]
+    pub alias: String,
     #[serde(default)]
     pub secret_type: Option<String>,
+}
+
+impl Account {
+    /// The name a connection token must use for this account. Servers
+    /// differ — 5 matches the alias against the account id, 3 against the
+    /// account's own alias (its username) — so the alias the detail gives
+    /// is the one value both take; a server that does not say falls back
+    /// to the id it always had.
+    pub fn token_name(&self) -> &str {
+        match self.alias.trim() {
+            "" => self.id.trim(),
+            alias => alias,
+        }
+    }
 }
 
 /// One asset with everything an import needs: the protocols it serves and

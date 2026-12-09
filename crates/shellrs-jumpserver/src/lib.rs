@@ -36,6 +36,10 @@ pub use model::{
 /// cap only makes more round trips.
 const PAGE_LIMIT: u64 = 200;
 
+/// How many pages one list may take before the client gives up: a guard
+/// against a pager that never ends, not a limit anyone should reach.
+const MAX_PAGES: usize = 10_000;
+
 /// How a client authenticates. Secrets are zeroized on drop and never
 /// shown by `Debug`.
 #[derive(Clone)]
@@ -92,9 +96,14 @@ impl JumpServerClient {
             "http" | "https" => {}
             scheme => return Err(Error::BadUrl(format!("unsupported scheme {scheme}"))),
         }
+        // No request may hang forever: a bastion that stops answering (a
+        // proxy black hole, a wedged worker) would otherwise leave a read
+        // spinning for good. A detail of a big asset can take a while, so
+        // the whole-request budget is generous.
         let http = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|error| Error::Network(error.to_string()))?;
         Ok(Self {
@@ -143,12 +152,12 @@ impl JumpServerClient {
         Ok(())
     }
 
-    /// The organizations the account belongs to, the system organization
-    /// left out: it holds service accounts rather than people's assets,
-    /// and the web UI does not offer it either.
+    /// The organizations the account belongs to, as the org step offers
+    /// them: the builtin `SYSTEM` one is left out, since it holds service
+    /// accounts; the builtin `Default` one stays, since it holds people's.
     pub async fn orgs(&self) -> Result<Vec<Org>, Error> {
         let orgs: Vec<Org> = self.paged("/api/v1/orgs/orgs/", &[]).await?;
-        Ok(orgs.into_iter().filter(|org| !org.internal).collect())
+        Ok(orgs.into_iter().filter(|org| !org.is_system()).collect())
     }
 
     /// The asset-tree nodes this user sees in the organization.
@@ -224,11 +233,27 @@ impl JumpServerClient {
         if status.is_success() {
             return Ok(response);
         }
-        let message = server_message_of(&response.text().await.unwrap_or_default());
+        let text = response.text().await.unwrap_or_default();
+        let value = serde_json::from_str::<Value>(&text).ok();
+        let message = match &value {
+            Some(value) => server_message_of_value(value),
+            None => text.trim().chars().take(200).collect(),
+        };
         Err(match status.as_u16() {
             401 => Error::AuthFailed { message },
             403 => Error::PermissionDenied { message },
             404 => Error::NotFound,
+            // A connection token naming an account this user may not use:
+            // its own code, since a newer name for an account is worth
+            // retrying with.
+            400 if value
+                .as_ref()
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                == Some("perm_account_invalid") =>
+            {
+                Error::AccountInvalid { message }
+            }
             429 => Error::RateLimited,
             _ => Error::BadResponse {
                 message: format!("HTTP {status}: {message}"),
@@ -245,7 +270,19 @@ impl JumpServerClient {
     ) -> Result<Vec<T>, Error> {
         let mut all = Vec::new();
         let mut offset: u64 = 0;
+        // A server that answers the same page for every offset (a broken
+        // pager, or one that ignores `offset`) would keep this loop going
+        // for good; two alike pages in a row and the read stops instead of
+        // spinning behind a loading page.
+        let mut previous: Option<String> = None;
+        let mut pages = 0usize;
         loop {
+            if pages >= MAX_PAGES {
+                return Err(Error::BadResponse {
+                    message: "the server keeps paging".into(),
+                });
+            }
+            pages += 1;
             let mut page_query = query.to_vec();
             page_query.push(("limit".into(), PAGE_LIMIT.to_string()));
             page_query.push(("offset".into(), offset.to_string()));
@@ -269,6 +306,13 @@ impl JumpServerClient {
                     })?
                 }
             };
+            let page = value.get("results").map(Value::to_string);
+            if !items.is_empty() && page.is_some() && page == previous {
+                return Err(Error::BadResponse {
+                    message: "the server answered with the same page twice".into(),
+                });
+            }
+            previous = page;
             let count = value.get("count").and_then(Value::as_u64);
             let returned = items.len() as u64;
             all.extend(items);
@@ -481,13 +525,6 @@ fn signature(secret: &str, method: &str, target: &str, date: &str) -> String {
 
 /// The server's words in an error body, when it wrote any: its `msg` or
 /// `detail` field.
-fn server_message_of(text: &str) -> String {
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => server_message_of_value(&value),
-        Err(_) => text.trim().chars().take(200).collect(),
-    }
-}
-
 fn server_message_of_value(value: &Value) -> String {
     ["msg", "detail"]
         .into_iter()

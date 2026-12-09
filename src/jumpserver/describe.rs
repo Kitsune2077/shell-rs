@@ -45,7 +45,9 @@ pub fn api_error(error: shellrs_jumpserver::Error) -> FetchError {
         Api::BadUrl(_) => FetchError::BadAddress,
         Api::AuthFailed { message } => FetchError::Auth { message },
         Api::MfaRequired => FetchError::Mfa,
-        Api::PermissionDenied { message } => FetchError::Permission { message },
+        Api::PermissionDenied { message } | Api::AccountInvalid { message } => {
+            FetchError::Permission { message }
+        }
         Api::Network(message) | Api::BadResponse { message } => FetchError::Unreachable { message },
         Api::NotFound => FetchError::Permission {
             message: String::new(),

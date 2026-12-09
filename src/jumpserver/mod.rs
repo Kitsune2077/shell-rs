@@ -18,5 +18,6 @@ mod fetch;
 pub use describe::FetchError;
 pub use dialog::{ImportOutcome, open_jumpserver_import_dialog};
 pub use fetch::{
-    AccountRow, ApiFetch, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice, OrgNode,
+    AccountRow, ApiFetch, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice,
+    OrgNode, Reading,
 };

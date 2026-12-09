@@ -6,6 +6,7 @@ use shellrs::app::ImportJumpServer;
 use shellrs::host::{AuthKind, HostData, JumpServerAuth, JumpServerRoute, Route};
 use shellrs::jumpserver::{
     AccountRow, AssetRow, Credentials, FetchError, Fetched, JumpServerFetch, OrgChoice, OrgNode,
+    Reading,
 };
 use shellrs::secrets::InMemorySecretStore;
 
@@ -38,7 +39,7 @@ impl JumpServerFetch for FakeBastion {
     fn fetch(
         &self,
         credentials: Credentials,
-        _progress: async_channel::Sender<String>,
+        _progress: async_channel::Sender<Reading>,
     ) -> futures::future::BoxFuture<'static, Result<Fetched, FetchError>> {
         Box::pin(async move {
             assert_eq!(
@@ -61,11 +62,13 @@ impl JumpServerFetch for FakeBastion {
                         nodes: vec!["node-1".into()],
                         accounts: vec![
                             AccountRow {
-                                account_id: "acc-root".into(),
+                                id: "acc-root".into(),
+                                alias: "acc-root".into(),
                                 username: "root".into(),
                             },
                             AccountRow {
-                                account_id: "acc-deploy".into(),
+                                id: "acc-deploy".into(),
+                                alias: "acc-deploy".into(),
                                 username: "deploy".into(),
                             },
                         ],
@@ -78,11 +81,13 @@ impl JumpServerFetch for FakeBastion {
                         platform: Some("Ubuntu".into()),
                         nodes: vec!["node-1".into()],
                         accounts: vec![AccountRow {
-                            account_id: "acc-root".into(),
+                            id: "acc-root".into(),
+                            alias: "acc-root".into(),
                             username: "root".into(),
                         }],
                     },
                 ],
+                failed: 0,
             })
         })
     }

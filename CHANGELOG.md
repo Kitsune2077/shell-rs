@@ -4,6 +4,14 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.23-beta.3]
+
+### Fixed
+
+- Import from JumpServer no longer stays on “Reading assets…” against JumpServer 3.10: every request gives up after a timeout instead of waiting for good, the loading page tells its phases apart (the permitted asset list, then `12 / 534` assets), a bastion that rebuilds its asset tree slowly no longer holds the read up, an asset whose detail cannot be read is counted above the table instead of quietly going missing, and a pager that answers the same page over and over stops the read instead of looping. Assets’ details are read several at a time, so a big organization reads faster. Verified against the community editions 3.10.24 and 5.2.1.
+- Hosts imported from a JumpServer 3.10 bastion now connect: a connection token names an account by the alias the bastion gives it (a username on 3, an id on 5), and a host imported with the other spelling retries once with the alias from the asset’s detail.
+- The builtin Default organization is offered again when reading a bastion — only the system one (SYSTEM) is left out — and an account with a single organization names it in every request, so a session that defaults to SYSTEM no longer reads an empty asset list.
+
 ## [0.1.23-beta.2]
 
 ### Fixed

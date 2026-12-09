@@ -1138,14 +1138,49 @@ async fn mint_jumpserver_token(
         true => shellrs_jumpserver::ProtocolKind::Sftp,
         false => shellrs_jumpserver::ProtocolKind::Ssh,
     };
-    client
+    let problem = |error| {
+        anyhow!(RouteFailure::JumpServer {
+            problem: JumpServerProblem::of(error),
+        })
+    };
+    let token = match client
         .create_connection_token(&jump.asset, &jump.account, protocol)
         .await
-        .map_err(|error| {
-            anyhow!(RouteFailure::JumpServer {
-                problem: JumpServerProblem::of(error),
-            })
-        })
+    {
+        Ok(token) => token,
+        Err(error @ shellrs_jumpserver::Error::AccountInvalid { .. }) => {
+            // Bastions name an account differently in a connection token
+            // (its username on 3, its id on 5), and a host saved before
+            // this client knew that may hold the other name. The asset's
+            // detail names both: one retry with the alias the server
+            // itself uses.
+            let alias = client
+                .asset_detail(&jump.asset)
+                .await
+                .ok()
+                .and_then(|detail| {
+                    detail
+                        .accounts
+                        .iter()
+                        .find(|account| {
+                            account.id == jump.account
+                                || account.alias == jump.account
+                                || account.username == jump.account
+                        })
+                        .map(|account| account.token_name().to_string())
+                })
+                .filter(|alias| alias != &jump.account);
+            match alias {
+                Some(alias) => client
+                    .create_connection_token(&jump.asset, &alias, protocol)
+                    .await
+                    .map_err(problem)?,
+                None => return Err(problem(error)),
+            }
+        }
+        Err(error) => return Err(problem(error)),
+    };
+    Ok(token)
 }
 
 /// Log in as `login`. A password the user typed is told to `secrets` once

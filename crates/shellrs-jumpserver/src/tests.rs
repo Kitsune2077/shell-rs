@@ -258,18 +258,21 @@ async fn an_endpoint_that_answers_a_plain_array_is_read_as_one_page() {
 /// treats it.
 #[tokio::test]
 async fn the_system_organization_is_left_out() {
+    // Both builtin organizations say `internal`, as JumpServer tells it;
+    // only `SYSTEM` is no place for people's assets.
     let stub = Stub::start(|_| {
         (
             200,
-            r#"[{"id": "org-1", "name": "DEFAULT"},
-                {"id": "org-2", "name": "SYSTEM", "internal": true}]"#
+            r#"[{"id": "org-1", "name": "DEFAULT", "internal": true, "is_default": true},
+                {"id": "org-2", "name": "SYSTEM", "internal": true},
+                {"id": "org-3", "name": "生产", "internal": false}]"#
                 .into(),
         )
     });
     let client = key_client(&stub.url);
     let orgs = client.orgs().await.unwrap();
     let ids: Vec<&str> = orgs.iter().map(|org| org.id.as_str()).collect();
-    assert_eq!(ids, ["org-1"]);
+    assert_eq!(ids, ["org-1", "org-3"]);
 }
 
 /// A node's path is rooted at the organization's own node, which is no
@@ -502,6 +505,50 @@ async fn a_permission_denied_keeps_the_servers_words() {
     );
 }
 
+#[test]
+fn a_token_names_an_account_by_the_alias_the_server_gave_it() {
+    let account = |id: &str, alias: &str, username: &str| Account {
+        id: id.into(),
+        name: String::new(),
+        username: username.into(),
+        alias: alias.into(),
+        secret_type: None,
+    };
+    // JumpServer 5 aliases a real account by its id, 3 by its username;
+    // both take the alias the detail named.
+    assert_eq!(account("66cc", "66cc", "root").token_name(), "66cc");
+    assert_eq!(account("55ff", "root", "root").token_name(), "root");
+    // A server that names no alias still takes the id it always had.
+    assert_eq!(account("acc-1", "", "root").token_name(), "acc-1");
+}
+
+#[tokio::test]
+async fn an_account_the_bastion_does_not_take_is_its_own_error() {
+    let stub = Stub::start(|_| {
+        (
+            400,
+            r#"{"code":"perm_account_invalid","detail":"Account not found"}"#.into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let error = client
+        .create_connection_token("asset-1", "acc-1", ProtocolKind::Ssh)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::AccountInvalid { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_pager_that_answers_the_same_page_twice_is_stopped() {
+    // A broken pager that keeps `next` set and ignores `offset` would
+    // otherwise keep this read going for good.
+    let page = r#"{"count":500,"next":"http://jms/api/?offset=200","results":[{"id":"a1","name":"web-01","address":"10.0.0.9","nodes":[],"platform":{"name":"Linux"}}]}"#;
+    let stub = Stub::start(move |_| (200, page.to_string()));
+    let client = key_client(&stub.url);
+    let error = client.assets().await.unwrap_err();
+    assert!(matches!(error, Error::BadResponse { .. }), "{error:?}");
+}
+
 /// The client against a real JumpServer, when one is given in
 /// `SHELLRS_TEST_JMS_URL` / `_USER` / `_PASSWORD` (an account that may
 /// connect to at least one asset); skipped otherwise, as the sync cores'
@@ -519,31 +566,54 @@ async fn a_real_bastion_gives_orgs_assets_and_a_token() {
         username: user,
         password: Zeroizing::new(password),
     });
+    eprintln!("[live] verify…");
     client.verify().await.unwrap();
     // A normal account may not list organizations (403): then the
     // account's own current organization serves and no header is sent.
+    eprintln!("[live] orgs…");
     match client.orgs().await {
         Ok(orgs) => {
+            eprintln!("[live] orgs = {}", orgs.len());
             if let Some(org) = orgs.first() {
                 client.set_org(Some(org.id.clone()));
             }
         }
-        Err(Error::PermissionDenied { .. }) => {}
+        Err(Error::PermissionDenied { .. }) => eprintln!("[live] orgs refused; own organization"),
         Err(error) => panic!("listing organizations: {error:?}"),
     }
+    eprintln!("[live] nodes…");
     let _nodes = client.nodes().await.unwrap();
+    eprintln!("[live] assets…");
     let assets = client.assets().await.unwrap();
+    eprintln!("[live] assets = {}", assets.len());
     assert!(!assets.is_empty(), "the account may use no asset");
-    let asset = &assets[0];
-    let detail = client.asset_detail(&asset.id).await.unwrap();
-    assert!(!detail.accounts.is_empty(), "the asset has no account");
+    // A bastion may hold assets with no account or without SSH; the
+    // first one that has both is the one to try.
+    let mut picked = None;
+    for asset in &assets {
+        eprintln!("[live] detail of {}…", asset.id);
+        let detail = client.asset_detail(&asset.id).await.unwrap();
+        if detail.accounts.is_empty() || detail.ssh_port().is_none() {
+            continue;
+        }
+        picked = Some((asset, detail));
+        break;
+    }
+    let Some((asset, detail)) = picked else {
+        panic!("no asset has an SSH protocol and an account to use it");
+    };
+    eprintln!("[live] detail: {} account(s)", detail.accounts.len());
+    assert!(
+        !detail.accounts[0].token_name().is_empty(),
+        "the account has no name a token could take"
+    );
     let Some(port) = detail.ssh_port() else {
         panic!("the asset has no SSH protocol: {detail:?}");
     };
     assert_ne!(port, 0);
     for protocol in [ProtocolKind::Ssh, ProtocolKind::Sftp] {
         let token = client
-            .create_connection_token(&asset.id, &detail.accounts[0].id, protocol)
+            .create_connection_token(&asset.id, detail.accounts[0].token_name(), protocol)
             .await
             .unwrap();
         assert!(!token.is_empty(), "an empty connection token");
