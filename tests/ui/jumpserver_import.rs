@@ -287,3 +287,119 @@ async fn the_menu_entry_opens_the_wizard_reading_the_real_api(cx: &mut TestAppCo
     .await;
     let _ = &workspace;
 }
+
+/// The production fetcher, on the executor the wizard runs it on: what
+/// 「连接」 does with the real `ApiFetch`. It must get as far as failing to
+/// connect — a panic here (an HTTP client with no runtime of its own, say)
+/// is what would crash the app.
+#[gpui_kit::test]
+async fn connecting_with_the_real_api_fails_to_reach_the_host_rather_than_panicking(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_jumpserver_import(
+                std::sync::Arc::new(shellrs::jumpserver::ApiFetch),
+                window,
+                cx,
+            )
+        });
+    });
+    in_frame(cx, handle, |window, cx| {
+        for (field, text) in [
+            // Nothing listens on this port: the call fails, it does not panic.
+            ("jms-url", "http://127.0.0.1:1"),
+            ("jms-user", "admin"),
+            ("jms-password", "admin"),
+        ] {
+            window.click(field, cx);
+            window.input(text, cx);
+        }
+        window.click("jms-connect", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(10), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-error").is_some()
+    })
+    .await;
+}
+
+/// A real bastion, given in `SHELLRS_TEST_JMS_URL` / `_USER` /
+/// `_PASSWORD` (a normal account that may connect to at least one asset):
+/// the wizard's own read, as 「连接」 and 「导入」 drive it, with the
+/// production fetcher. Skipped unless the first variable is set; run with
+/// `-- --include-ignored`.
+#[gpui_kit::test]
+#[ignore = "needs SHELLRS_TEST_JMS_URL, SHELLRS_TEST_JMS_USER and SHELLRS_TEST_JMS_PASSWORD"]
+async fn a_real_bastion_imports_through_the_wizards_own_read(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("SHELLRS_TEST_JMS_URL") else {
+        return;
+    };
+    let user = std::env::var("SHELLRS_TEST_JMS_USER").unwrap_or_else(|_| "admin".into());
+    let password = std::env::var("SHELLRS_TEST_JMS_PASSWORD").unwrap_or_else(|_| "ChangeMe".into());
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets.clone());
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    in_frame(cx, handle, |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_jumpserver_import(
+                std::sync::Arc::new(shellrs::jumpserver::ApiFetch),
+                window,
+                cx,
+            )
+        });
+    });
+    in_frame(cx, handle, |window, cx| {
+        for (field, text) in [
+            ("jms-url", url.as_str()),
+            ("jms-user", user.as_str()),
+            ("jms-password", password.as_str()),
+        ] {
+            window.click(field, cx);
+            window.input(text, cx);
+        }
+        window.click("jms-connect", cx);
+    });
+    // Either the organization step (several organizations) or the
+    // preview's first row (one, or listing was refused).
+    cx.wait_for(handle.into(), Duration::from_secs(30), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-next").is_some()
+            || window.try_find(("jms-status", 0usize)).is_some()
+            || window.try_find("jms-error").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window.try_find("jms-error").is_none(),
+            "the bastion refused the read"
+        );
+    });
+    if in_frame(cx, handle, |window, _| {
+        window.try_find("jms-next").is_some()
+    }) {
+        in_frame(cx, handle, |window, cx| window.click("jms-next", cx));
+    }
+    cx.wait_for(handle.into(), Duration::from_secs(30), |window, cx| {
+        window.render_frame(cx);
+        window.try_find(("jms-status", 0usize)).is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let imported: Vec<_> = store
+            .hosts()
+            .iter()
+            .filter(|host| matches!(host.route, Route::JumpServer(_)))
+            .collect();
+        assert!(!imported.is_empty(), "nothing imported");
+        let [server] = store.jumpserver_servers() else {
+            panic!("{:?}", store.jumpserver_servers());
+        };
+        assert_eq!(server.base_url.as_ref(), url.trim());
+        assert!(secrets.get(&server.secret()).unwrap().is_some());
+    });
+}

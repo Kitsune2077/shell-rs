@@ -207,8 +207,15 @@ async fn a_path_under_the_server_is_kept() {
 
 #[tokio::test]
 async fn lists_are_followed_through_their_pages() {
+    // The shape a real server answers with: a platform whose id is a
+    // number, category and type as objects, a null zone, connectivity.
     let assets = r#"[
-        {"id": "a1", "name": "web", "address": "10.0.0.1"},
+        {"id": "a1", "name": "web", "address": "10.0.0.1",
+         "platform": {"id": 1, "name": "Linux"}, "zone": null,
+         "category": {"value": "host", "label": "Host"},
+         "type": {"value": "linux", "label": "Linux"},
+         "connectivity": {"value": "err", "label": "Error"},
+         "nodes": [{"id": "n1", "name": "华东"}], "labels": []},
         {"id": "a2", "name": "db", "address": "10.0.0.2", "is_active": false}
     ]"#;
     let stub = Stub::start(move |recorded| {
@@ -247,6 +254,40 @@ async fn an_endpoint_that_answers_a_plain_array_is_read_as_one_page() {
     assert_eq!(orgs[1].name, "生产");
 }
 
+/// The system organization is no place for people's assets, as the web UI
+/// treats it.
+#[tokio::test]
+async fn the_system_organization_is_left_out() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            r#"[{"id": "org-1", "name": "DEFAULT"},
+                {"id": "org-2", "name": "SYSTEM", "internal": true}]"#
+                .into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let orgs = client.orgs().await.unwrap();
+    let ids: Vec<&str> = orgs.iter().map(|org| org.id.as_str()).collect();
+    assert_eq!(ids, ["org-1"]);
+}
+
+/// A node's path is rooted at the organization's own node, which is no
+/// group.
+#[test]
+fn a_nodes_path_drops_the_organizations_own_node() {
+    let node = |full_value: &str| Node {
+        id: "n".into(),
+        full_value: full_value.into(),
+        name: String::new(),
+    };
+    assert_eq!(node("/DEFAULT/生产/华东").path(), "生产/华东");
+    assert_eq!(node("/DEFAULT/生产").path(), "生产");
+    assert_eq!(node("/DEFAULT").path(), "");
+    assert_eq!(node("/").path(), "");
+    assert_eq!(node("").path(), "");
+}
+
 #[tokio::test]
 async fn an_asset_detail_names_protocols_and_accounts() {
     let stub = Stub::start(|recorded| {
@@ -255,9 +296,12 @@ async fn an_asset_detail_names_protocols_and_accounts() {
             200,
             r#"{
                 "id": "asset-1", "name": "web",
-                "permed_protocols": [{"name": "ssh", "port": 2222}, {"name": "sftp", "port": 22}],
+                "permed_protocols": [{"name": "ssh", "port": 2222, "public": true,
+                    "setting": {"sftp_home": "/tmp", "sftp_enabled": true}},
+                    {"name": "sftp", "port": 22}],
                 "permed_accounts": [
-                    {"id": "acc-1", "name": "root", "username": "root", "secret_type": "password"},
+                    {"id": "acc-1", "name": "root", "username": "root", "secret_type": "password",
+                     "alias": "", "actions": []},
                     {"id": "acc-2", "name": "deploy key", "secret_type": "ssh_key"}
                 ]
             }"#
@@ -319,6 +363,14 @@ async fn a_connection_token_is_minted_with_its_protocol() {
         assert_eq!(body["asset"], "a1");
         assert_eq!(body["account"], "acc-1");
         assert_eq!(body["protocol"], spelling.as_str());
+        // Newer servers require the method to be named; koko's clients.
+        assert_eq!(
+            body["connect_method"],
+            match protocol {
+                ProtocolKind::Ssh => "ssh_client",
+                ProtocolKind::Sftp => "sftp_client",
+            }
+        );
     }
 }
 
@@ -448,6 +500,54 @@ async fn a_permission_denied_keeps_the_servers_words() {
         matches!(error, Error::PermissionDenied { ref message } if message.contains("no asset")),
         "{error:?}"
     );
+}
+
+/// The client against a real JumpServer, when one is given in
+/// `SHELLRS_TEST_JMS_URL` / `_USER` / `_PASSWORD` (an account that may
+/// connect to at least one asset); skipped otherwise, as the sync cores'
+/// live tests. Run with `-- --include-ignored`.
+#[tokio::test]
+#[ignore = "needs SHELLRS_TEST_JMS_URL, SHELLRS_TEST_JMS_USER and SHELLRS_TEST_JMS_PASSWORD"]
+async fn a_real_bastion_gives_orgs_assets_and_a_token() {
+    let Ok(url) = std::env::var("SHELLRS_TEST_JMS_URL") else {
+        return;
+    };
+    let user = std::env::var("SHELLRS_TEST_JMS_USER").unwrap_or_else(|_| "admin".into());
+    let password = std::env::var("SHELLRS_TEST_JMS_PASSWORD").unwrap_or_else(|_| "ChangeMe".into());
+    let mut client = JumpServerClient::new(&url, "ShellRS test").unwrap();
+    client.set_auth(Auth::Password {
+        username: user,
+        password: Zeroizing::new(password),
+    });
+    client.verify().await.unwrap();
+    // A normal account may not list organizations (403): then the
+    // account's own current organization serves and no header is sent.
+    match client.orgs().await {
+        Ok(orgs) => {
+            if let Some(org) = orgs.first() {
+                client.set_org(Some(org.id.clone()));
+            }
+        }
+        Err(Error::PermissionDenied { .. }) => {}
+        Err(error) => panic!("listing organizations: {error:?}"),
+    }
+    let _nodes = client.nodes().await.unwrap();
+    let assets = client.assets().await.unwrap();
+    assert!(!assets.is_empty(), "the account may use no asset");
+    let asset = &assets[0];
+    let detail = client.asset_detail(&asset.id).await.unwrap();
+    assert!(!detail.accounts.is_empty(), "the asset has no account");
+    let Some(port) = detail.ssh_port() else {
+        panic!("the asset has no SSH protocol: {detail:?}");
+    };
+    assert_ne!(port, 0);
+    for protocol in [ProtocolKind::Ssh, ProtocolKind::Sftp] {
+        let token = client
+            .create_connection_token(&asset.id, &detail.accounts[0].id, protocol)
+            .await
+            .unwrap();
+        assert!(!token.is_empty(), "an empty connection token");
+    }
 }
 
 #[tokio::test]

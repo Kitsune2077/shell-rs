@@ -11,6 +11,11 @@ pub struct Org {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// A system organization (`SYSTEM`), which holds service accounts
+    /// rather than people's assets: the web UI does not offer it, and
+    /// neither does the import.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 /// A node (资产树节点). The tree the API returns is flat; a node's place is
@@ -26,20 +31,29 @@ pub struct Node {
 }
 
 impl Node {
-    /// The group path this node stands for: `生产/华东`.
+    /// The group path this node stands for: `生产/华东`. A `full_value` is
+    /// rooted at the organization's own node — `/DEFAULT/生产/华东` for an
+    /// organization called DEFAULT — and that first part is no group: a
+    /// node directly under it is no group at all.
     pub fn path(&self) -> String {
-        match self.full_value.trim() {
-            "" => self.name.trim().to_string(),
-            path => path.trim().to_string(),
+        let full_value = self.full_value.trim();
+        if full_value.is_empty() {
+            return String::new();
         }
+        let parts: Vec<&str> = full_value
+            .split('/')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        parts.iter().skip(1).copied().collect::<Vec<_>>().join("/")
     }
 }
 
 /// The platform an asset runs: its name is what the web UI shows, such as
-/// `Linux`, `CentOS`, `Windows`.
+/// `Linux`, `CentOS`, `Windows`. The server's `id` is a number, and the
+/// client never needs it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Platform {
-    pub id: String,
     #[serde(default)]
     pub name: String,
 }
@@ -144,6 +158,16 @@ impl ProtocolKind {
         match self {
             ProtocolKind::Ssh => "ssh",
             ProtocolKind::Sftp => "sftp",
+        }
+    }
+
+    /// How the client connects, as newer servers require it to be named:
+    /// koko's SSH client, or its SFTP client. Older servers take it as an
+    /// extra field and ignore it.
+    pub fn connect_method(self) -> &'static str {
+        match self {
+            ProtocolKind::Ssh => "ssh_client",
+            ProtocolKind::Sftp => "sftp_client",
         }
     }
 }

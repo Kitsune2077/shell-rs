@@ -11,6 +11,19 @@ use zeroize::Zeroizing;
 
 use super::describe::FetchError;
 
+/// Run `future` on a runtime of its own, on the calling thread: the
+/// wizard runs on the app's background executor, which is not Tokio, and
+/// the JumpServer client's HTTP calls need one. It is the same shape as
+/// the SSH core's workers, which block a worker thread on a runtime for
+/// their whole job; a read blocks one background worker at a time.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+        .block_on(future)
+}
+
 /// Who to call, and as whom. The secret is in here in one piece: the
 /// dialog resolved it from what was typed or from the keychain before any
 /// of this ran, and it is zeroized when these are dropped.
@@ -139,7 +152,15 @@ impl JumpServerFetch for ApiFetch {
     ) -> BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>> {
         async move {
             let client = client(&credentials)?;
-            let orgs = client.orgs().await.map_err(super::describe::api_error)?;
+            let orgs = match block_on(async { client.orgs().await }) {
+                Ok(orgs) => orgs,
+                // Listing organizations takes an RBAC permission the
+                // account may lack; its own organization (the server's
+                // current one) still serves, and the wizard simply does
+                // not ask.
+                Err(shellrs_jumpserver::Error::PermissionDenied { .. }) => Vec::new(),
+                Err(error) => return Err(super::describe::api_error(error)),
+            };
             Ok(orgs.iter().map(OrgChoice::from).collect())
         }
         .boxed()
@@ -151,58 +172,60 @@ impl JumpServerFetch for ApiFetch {
         progress: Sender<String>,
     ) -> BoxFuture<'static, Result<Fetched, FetchError>> {
         async move {
-            use futures::StreamExt as _;
             let client = client(&credentials)?;
-            let nodes = client
-                .nodes()
-                .await
-                .map_err(super::describe::api_error)?
-                .into_iter()
-                .map(|node| OrgNode {
-                    path: node.path(),
-                    id: node.id,
-                })
-                .collect();
-            let assets = client.assets().await.map_err(super::describe::api_error)?;
-            // The list names no ports and no accounts: each asset's detail
-            // does. A few at a time, and each one that lands told as it
-            // did.
-            let total = assets.len();
-            let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let details = futures::stream::iter(assets.into_iter().map(|asset| {
-                let client = &client;
-                let progress = progress.clone();
-                let done = done.clone();
-                async move {
-                    let detail = client
-                        .asset_detail(&asset.id)
-                        .await
-                        .map_err(super::describe::api_error);
-                    let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let _ = progress.try_send(format!("{finished} / {total}"));
-                    (asset, detail)
+            block_on(async move {
+                use futures::StreamExt as _;
+                let nodes = client
+                    .nodes()
+                    .await
+                    .map_err(super::describe::api_error)?
+                    .into_iter()
+                    .map(|node| OrgNode {
+                        path: node.path(),
+                        id: node.id,
+                    })
+                    .collect();
+                let assets = client.assets().await.map_err(super::describe::api_error)?;
+                // The list names no ports and no accounts: each asset's
+                // detail does. A few at a time, and each one that lands
+                // told as it did.
+                let total = assets.len();
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let details = futures::stream::iter(assets.into_iter().map(|asset| {
+                    let client = &client;
+                    let progress = progress.clone();
+                    let done = done.clone();
+                    async move {
+                        let detail = client
+                            .asset_detail(&asset.id)
+                            .await
+                            .map_err(super::describe::api_error);
+                        let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let _ = progress.try_send(format!("{finished} / {total}"));
+                        (asset, detail)
+                    }
+                }))
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+                let mut rows = Vec::new();
+                let mut failed = 0usize;
+                for (asset, detail) in details {
+                    let Ok(detail) = detail else {
+                        failed += 1;
+                        continue;
+                    };
+                    rows.push(asset_row(&asset, &detail));
                 }
-            }))
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await;
-            let mut rows = Vec::new();
-            let mut failed = 0usize;
-            for (asset, detail) in details {
-                let Ok(detail) = detail else {
-                    failed += 1;
-                    continue;
-                };
-                rows.push(asset_row(&asset, &detail));
-            }
-            if failed > 0 && rows.is_empty() {
-                return Err(FetchError::Unreachable {
-                    message: String::new(),
-                });
-            }
-            Ok(Fetched {
-                nodes,
-                assets: rows,
+                if failed > 0 && rows.is_empty() {
+                    return Err(FetchError::Unreachable {
+                        message: String::new(),
+                    });
+                }
+                Ok(Fetched {
+                    nodes,
+                    assets: rows,
+                })
             })
         }
         .boxed()

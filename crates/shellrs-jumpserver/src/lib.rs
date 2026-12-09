@@ -143,9 +143,12 @@ impl JumpServerClient {
         Ok(())
     }
 
-    /// The organizations the account belongs to.
+    /// The organizations the account belongs to, the system organization
+    /// left out: it holds service accounts rather than people's assets,
+    /// and the web UI does not offer it either.
     pub async fn orgs(&self) -> Result<Vec<Org>, Error> {
-        self.paged("/api/v1/orgs/orgs/", &[]).await
+        let orgs: Vec<Org> = self.paged("/api/v1/orgs/orgs/", &[]).await?;
+        Ok(orgs.into_iter().filter(|org| !org.internal).collect())
     }
 
     /// The asset-tree nodes this user sees in the organization.
@@ -192,6 +195,7 @@ impl JumpServerClient {
                     "asset": asset,
                     "account": account,
                     "protocol": protocol.as_str(),
+                    "connect_method": protocol.connect_method(),
                 })),
             )
             .await?;

@@ -4,6 +4,13 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.23-beta.2]
+
+### Fixed
+
+- Import from JumpServer no longer crashes the app right after signing in: the wizard's requests ran on a thread with no runtime of the client's own.
+- Import from JumpServer works against JumpServer 5 too: the platform of an asset is read as servers write it, the connection token names the client method newer servers require, a node's group path no longer starts with the organization's own node, an account whose role may not list organizations reads its own organization as the web UI does, and an asset that doesn't serve SFTP on the bastion says so when an SFTP tab is opened. It was tested against a real JumpServer 5.2.1.
+
 ## [0.1.23-beta.1]
 
 ### Added

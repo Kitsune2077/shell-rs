@@ -30,7 +30,7 @@ A refused login says why — a wrong password, a locked account, a deleted Acces
 
 ## Organizations
 
-When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked.
+When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked, and neither is one whose role may not list organizations: the wizard reads the account's own (current) organization, as the web UI does. The bastion's system organization (SYSTEM) is neither listed nor imported.
 
 ## Choosing the assets
 
@@ -47,7 +47,7 @@ Choose **Import** and the hosts are made, with one JumpServer source and its pas
 ## Using the imported hosts
 
 - **Double-click** opens a terminal, as for any host, with tabs, recording, snippets, broadcast and the rest.
-- **SFTP** (Open SFTP from the tab's menu, or ⌘⇧F) opens a connection of its own through the bastion: browsing, upload, download and resuming all work.
+- **SFTP** (Open SFTP from the tab's menu, or ⌘⇧F) opens a connection of its own through the bastion: browsing, upload, download and resuming all work — provided the asset serves SFTP on the bastion (a Linux host made in the web UI has the sftp protocol by default; one made through the API with SSH alone does not). Without it the bastion refuses an SFTP token and the SFTP tab cannot connect; the terminal is unaffected.
 - The **external CLI**'s `shellrs exec <host-id> "<command>"`, `upload`, `download` and `sync` all work.
 - **Test connection** mints a token first, and says what the bastion refused when it does.
 - Editing the host renames it, moves it, or changes its notes; its connection shows as 经 JumpServer / Through JumpServer and cannot be switched to direct here. To change the way, import it again.
