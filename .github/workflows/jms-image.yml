@@ -1,14 +1,14 @@
-# One-off: fetch the JumpServer core image from Docker Hub (unreachable from
-# the dev machine) and publish it as a GitHub release asset it can download.
-# Lives on a throwaway branch; not part of the app's CI.
+# Fetch a JumpServer image from Docker Hub (unreachable from the dev
+# machine) on a runner and publish it as a GitHub release asset the dev
+# machine can download. Started by hand only; not part of the app's CI.
 name: jms-image
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: JumpServer version (image tag)
-        default: "v5.2.1"
+      image:
+        description: Image to save (name:tag)
+        default: "jumpserver/core:v5.2.1-ce"
 
 permissions:
   contents: write
@@ -20,17 +20,17 @@ jobs:
     steps:
       - name: Pull and save
         run: |
-          image="jumpserver/core:${{ inputs.version }}"
-          docker pull "$image"
-          docker save "$image" | gzip -1 > core.tar.gz
-          ls -l core.tar.gz
-          split -b 1800m -d -a 1 core.tar.gz core.tar.gz.part-
-          ls -l core.tar.gz.part-*
+          docker pull "${{ inputs.image }}"
+          docker save "${{ inputs.image }}" | gzip -1 > image.tar.gz
+          ls -l image.tar.gz
+          split -b 1800m -d -a 1 image.tar.gz image.tar.gz.part-
+          ls -l image.tar.gz.part-*
       - name: Publish as a release asset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="jms-image-${{ inputs.version }}"
-          gh release view "$tag" >/dev/null 2>&1 || \
-            gh release create "$tag" --notes "JumpServer core image, saved for the dev machine."
-          gh release upload "$tag" core.tar.gz.part-* --clobber
+          tag="jms-image-$(printf '%s' '${{ inputs.image }}' | tr '/:' '--')"
+          repo="$GITHUB_REPOSITORY"
+          gh release view "$tag" --repo "$repo" >/dev/null 2>&1 || \
+            gh release create "$tag" --repo "$repo" --notes "JumpServer image (${{ inputs.image }}), saved for the dev machine."
+          gh release upload "$tag" image.tar.gz.part-* --repo "$repo" --clobber
