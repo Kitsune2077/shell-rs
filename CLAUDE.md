@@ -79,6 +79,8 @@ cargo test -p shellrs-ssh                   # 只跑 SSH 核心（不编 GPUI）
 cargo test -p shellrs-assistant             # 只跑 AI 助手核心（不编 GPUI，不联网：脚本化的假模型）
 cargo test -p shellrs-hosts                 # 只跑主机核心（数据库、HostData、同步一轮；不编 GPUI，快）
 cargo test -p shellrs-jumpserver            # 只跑 JumpServer 的 API 客户端（本机假服务器）
+SHELLRS_TEST_JMS_URL=… SHELLRS_TEST_JMS_USER=… SHELLRS_TEST_JMS_PASSWORD=… cargo test -p shellrs-jumpserver -- --include-ignored   # 对真实 JumpServer：登录、组织、资产、账号、两种连接令牌
+SHELLRS_TEST_JMS_URL=… SHELLRS_TEST_JMS_USER=… SHELLRS_TEST_JMS_PASSWORD=… cargo test --test ui a_real_bastion_imports -- --include-ignored   # 向导本体对真实 JumpServer 读取和导入
 cargo test -p shellrs-mobile                # 手机端的 FFI 层（不带 -p 的 cargo 命令不含它，clippy 也要单独跑）
 scripts/build-ios.sh; scripts/build-android.sh   # 手机端的库和 Swift / Kotlin 绑定，产物在 target/mobile/；之后 crates/shellrs-mobile/tests/{swift,kotlin}/run.sh 编译并跑一遍绑定
 cargo test -p shellrs-sync webdav -- --include-ignored  # WebDAV 后端对本机 Apache（macOS 自带；Debian 装 apache2）；设 SHELLRS_TEST_WEBDAV_URL/_USER/_PASSWORD 改测别的服务器
