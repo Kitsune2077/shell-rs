@@ -91,21 +91,69 @@ jumpserver.org.next:
   ja: 資産を読み込む
 
 jumpserver.preview.loading:
-  zh-CN: 正在读取资产…
-  en: Reading assets…
-  ja: 資産を読み込み中…
-jumpserver.preview.reading_list:
-  zh-CN: 正在读取有权限的资产列表…
-  en: Reading the permitted asset list…
-  ja: 権限のある資産リストを読み込み中…
-jumpserver.preview.counting:
-  zh-CN: 正在读取资产 %{progress}…
-  en: "Reading assets %{progress}…"
-  ja: 資産を読み込み中 %{progress}…
+  zh-CN: 正在读取有权限的资产…
+  en: Reading the permitted assets…
+  ja: 権限のある資産を読み込み中…
+jumpserver.preview.reading_accounts:
+  zh-CN: 正在读取账号 %{done} / %{total} · 已用时 %{elapsed}
+  en: "Reading accounts %{done} / %{total} · %{elapsed} elapsed"
+  ja: アカウントを読み込み中 %{done} / %{total} · 経過 %{elapsed}
+jumpserver.preview.elapsed_seconds:
+  zh-CN: "%{count} 秒"
+  en: "%{count} s"
+  ja: "%{count} 秒"
+jumpserver.preview.elapsed_minutes:
+  zh-CN: "%{minutes} 分 %{seconds} 秒"
+  en: "%{minutes} min %{seconds} s"
+  ja: "%{minutes} 分 %{seconds} 秒"
+jumpserver.preview.seconds:
+  zh-CN: "%{seconds} 秒"
+  en: "%{seconds} s"
+  ja: "%{seconds} 秒"
+jumpserver.preview.pending:
+  zh-CN: 读取中…
+  en: Reading…
+  ja: 読み込み中…
+jumpserver.preview.failed:
+  zh-CN: 读取失败
+  en: Could not be read
+  ja: 読み取り失敗
+jumpserver.preview.empty.title:
+  zh-CN: 没有读到可连接的资产
+  en: No assets to connect to were read
+  ja: 接続できる資産がありませんでした
+jumpserver.preview.empty.hint:
+  zh-CN: 这个账号在当前组织下没有资产的连接权限，或者资产在别的组织里。可以在堡垒机网页版「我的资产」里核对；有别的组织时，选另一个再读一次。
+  en: The account may have no asset permission in this organization, or the assets are in another one. Check the assets it may use on the bastion's web UI; when there are other organizations, pick another and read again.
+  ja: この組織では資産の接続権限がないか、資産が別の組織にあります。堡垒机のウェブ版「マイ資産」で確認してください。別の組織がある場合は、選び直して読み込んでください。
+jumpserver.preview.pick_org:
+  zh-CN: 选择组织
+  en: Choose organization
+  ja: 組織を選択
 jumpserver.preview.partial:
-  zh-CN: 有 %{count} 个资产的详情没能读取，未列在下面。
-  en: "%{count} assets could not be read and are not listed."
-  ja: "%{count} 件の資産を読み取れず、一覧に表示していません。"
+  zh-CN: 有 %{count} 个资产的账号没能读取，标为「读取失败」，这些资产没有导入；可以稍后重新导入。
+  en: "The accounts of %{count} assets could not be read, marked “Could not be read”; those assets were not imported. Import again later."
+  ja: "%{count} 件の資産のアカウントを読み取れず「読み取り失敗」と表示しました。これらの資産はインポートされていません。後でもう一度インポートしてください。"
+jumpserver.preview.no_ssh:
+  zh-CN: 另有 %{count} 个资产没有 SSH 协议（数据库、RDP 等），未列出。
+  en: "Another %{count} assets serve no SSH protocol (databases, RDP and the like) and are not listed."
+  ja: "ほかに %{count} 件の資産には SSH プロトコルがないため（データベース、RDP など）、一覧に出していません。"
+jumpserver.preview.no_response:
+  zh-CN: 无响应
+  en: No response
+  ja: 応答なし
+jumpserver.preview.requests.show:
+  zh-CN: 请求明细
+  en: Requests
+  ja: リクエスト詳細
+jumpserver.preview.requests.hide:
+  zh-CN: 收起请求明细
+  en: Hide requests
+  ja: リクエスト詳細を閉じる
+jumpserver.preview.requests.copy:
+  zh-CN: 复制
+  en: Copy
+  ja: コピー
 jumpserver.preview.group_placeholder:
   zh-CN: 分组路径，如 生产/华东
   en: Group path, such as Production/East

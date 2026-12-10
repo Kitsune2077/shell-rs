@@ -30,19 +30,23 @@ A refused login says why — a wrong password, a locked account, a deleted Acces
 
 ## Organizations
 
-When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked: the read names that organization in every request. Neither is one whose role may not list organizations: the wizard reads the account's own (current) organization, as the web UI does. Only the builtin system organization (SYSTEM) is left out; the builtin Default one holds assets and is offered like any other.
+When the account belongs to several organizations, pick one after connecting and then choose **Read assets**. Assets, accounts and tokens all live inside an organization, so each organization is imported once; importing another means running the wizard again, and both sources are kept. An account with a single organization is not asked: the read names that organization in every request. When the role may not list organizations, the account's own profile still names the ones it may work in, and the wizard asks from those (common on Enterprise). Only the builtin system organization (SYSTEM) is left out; the builtin Default one holds assets and is offered like any other.
 
 ## Choosing the assets
 
-The read shows a table of 名称 / 分组 / 地址 / 端口 / 账号 / 状态:
+After connecting, the whole asset tree is read first — one request, the same one the web UI's My assets page makes — and the table appears at once as 名称 / 分组 / 地址 / 端口 / 账号 / 状态. Each asset's accounts follow, one asset at a time:
 
 - **One row is one account of one asset.** An asset with several accounts lists them row by row, the name carrying the account (`web-01（root）`); the first account of each asset is picked and the rest are yours to tick.
 - **Group** comes from the bastion's asset tree as a path such as `Production/East`, and can be edited. Groups that are not there are made.
-- **Port** is the asset's SSH port.
+- **Port** is the asset's SSH port; it is empty until the asset's accounts are read.
+- **Reading… (`读取中…`)** means that asset's accounts are not in yet; above the table it says `正在读取账号 12 / 534 · 已用时 20 秒` (reading accounts, with the time it has taken).
 - **已导入 / Imported already** rows are greyed and cannot be ticked: that asset and account of this bastion has been imported before.
-- Assets with no SSH protocol (database- or RDP-only machines) are left out.
+- **Could not be read (`读取失败`)** rows are assets whose accounts could not be read (a timeout, an asset removed meanwhile); they import nothing, and the table says how many there were.
+- Assets with no SSH protocol (database- or RDP-only machines) are left out; the table says how many.
 
-A big organization takes a while: the table says 正在读取有权限的资产列表… (reading the permitted asset list) and then 正在读取资产 12 / 534… (reading the assets). Each asset's port and accounts come from its own detail, a few read at a time; if some cannot be read (a timeout, an asset removed meanwhile) the table says how many and lists the rest. Closing the dialog stops the read, and every request has a timeout, so a bastion that stops answering never leaves the page spinning.
+**What has been read can be imported already**: tick the assets whose accounts are in and choose **Import** while the rest is still being read. Importing again later greys out what is there and brings in only what is new.
+
+When an organization holds no asset at all, the table says why and offers **Choose organization** rather than a spinner for good. Below the table, **Requests** lists the last few requests with their status and time — and copies them — so a slow or failed read says what it was doing.
 
 Choose **Import** and the hosts are made, with one JumpServer source and its password or Access Key kept in the system keychain.
 
@@ -61,5 +65,5 @@ Choose **Import** and the hosts are made, with one JumpServer source and its pas
 - **Not synced**: hosts entered through a bastion do not travel between devices; import them on each computer.
 - **`exec --terminal` works**; a plain `exec` that the bastion's command filter holds back can be run there instead.
 - An account can import only the organization it can read; pick another and run the wizard again for that one.
-- With thousands of assets on a slow bastion the read takes minutes; the progress shows how far it is. Closing the dialog stops it, and importing again greys out the rows already imported.
+- Accounts are read one asset at a time (one request each): with thousands of assets on a slow bastion, filling them in takes minutes. The table shows the count and the time taken, what has arrived can be imported already, and closing the dialog stops the read.
 - Assets deleted or re-permissioned on the bastion do not update the imported hosts by themselves: import again — imported rows are greyed, and new ones are added.

@@ -6,24 +6,62 @@ use shellrs::app::ImportJumpServer;
 use shellrs::host::{AuthKind, HostData, JumpServerAuth, JumpServerRoute, Route};
 use shellrs::jumpserver::{
     AccountRow, AssetRow, Credentials, FetchError, Fetched, JumpServerFetch, OrgChoice, OrgNode,
-    Reading,
+    Read, Reading,
 };
 use shellrs::secrets::InMemorySecretStore;
 
 use crate::support::*;
 
-/// A bastion the test stands in for: two organizations, one node, and two
-/// assets, the first entered with two accounts.
-struct FakeBastion;
+fn account(id: &str, username: &str) -> AccountRow {
+    AccountRow {
+        id: id.into(),
+        alias: id.into(),
+        username: username.into(),
+    }
+}
 
-impl JumpServerFetch for FakeBastion {
-    fn orgs(
-        &self,
-        credentials: Credentials,
-    ) -> futures::future::BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>> {
-        Box::pin(async move {
-            assert_eq!(credentials.base_url, "https://jms.example.com");
-            Ok(vec![
+fn asset(asset_id: &str, name: &str, address: &str, platform: &str) -> AssetRow {
+    AssetRow {
+        asset_id: asset_id.into(),
+        name: name.into(),
+        address: address.into(),
+        ssh_port: None,
+        platform: Some(platform.into()),
+        nodes: vec!["node-1".into()],
+        accounts: Vec::new(),
+    }
+}
+
+/// The tree the fake bastion names: two assets, the first entered with two
+/// accounts.
+fn fake_tree() -> Fetched {
+    Fetched {
+        nodes: vec![OrgNode {
+            id: "node-1".into(),
+            path: "生产/华东".into(),
+        }],
+        assets: vec![
+            asset("asset-1", "web-01", "10.0.1.1", "CentOS 7.9"),
+            asset("asset-2", "db-01", "10.0.1.2", "Ubuntu"),
+        ],
+    }
+}
+
+/// A bastion the test stands in for: what its org step offers, the tree a
+/// read finds, and the detail of each asset.
+struct FakeBastion {
+    orgs: Vec<OrgChoice>,
+    tree: Fetched,
+    details: Vec<(String, Result<AssetRow, FetchError>)>,
+    /// Wait for ever after the details instead of ending the read: what a
+    /// slow bastion looks like while the table is still filling in.
+    hold: bool,
+}
+
+impl FakeBastion {
+    fn stored() -> Self {
+        Self {
+            orgs: vec![
                 OrgChoice {
                     id: "org-1".into(),
                     name: "默认组织".into(),
@@ -32,73 +70,85 @@ impl JumpServerFetch for FakeBastion {
                     id: "org-2".into(),
                     name: "生产".into(),
                 },
-            ])
+            ],
+            tree: fake_tree(),
+            details: vec![
+                (
+                    "asset-1".into(),
+                    Ok(AssetRow {
+                        accounts: vec![
+                            account("acc-root", "root"),
+                            account("acc-deploy", "deploy"),
+                        ],
+                        ssh_port: Some(22),
+                        ..asset("asset-1", "web-01", "10.0.1.1", "CentOS 7.9")
+                    }),
+                ),
+                (
+                    "asset-2".into(),
+                    Ok(AssetRow {
+                        accounts: vec![account("acc-root", "root")],
+                        ssh_port: Some(2222),
+                        ..asset("asset-2", "db-01", "10.0.1.2", "Ubuntu")
+                    }),
+                ),
+            ],
+            hold: false,
+        }
+    }
+}
+
+impl JumpServerFetch for FakeBastion {
+    fn orgs(
+        &self,
+        credentials: Credentials,
+    ) -> futures::future::BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>> {
+        let orgs = self.orgs.clone();
+        Box::pin(async move {
+            assert_eq!(credentials.base_url, "https://jms.example.com");
+            Ok(orgs)
         })
     }
 
     fn fetch(
         &self,
-        credentials: Credentials,
-        _progress: async_channel::Sender<Reading>,
-    ) -> futures::future::BoxFuture<'static, Result<Fetched, FetchError>> {
+        _read: Read,
+        progress: async_channel::Sender<Reading>,
+    ) -> futures::future::BoxFuture<'static, Result<(), FetchError>> {
+        let tree = self.tree.clone();
+        let details = self.details.clone();
+        let hold = self.hold;
         Box::pin(async move {
-            assert_eq!(
-                credentials.org.as_deref(),
-                Some("org-1"),
-                "the first organization is picked"
-            );
-            Ok(Fetched {
-                nodes: vec![OrgNode {
-                    id: "node-1".into(),
-                    path: "生产/华东".into(),
-                }],
-                assets: vec![
-                    AssetRow {
-                        asset_id: "asset-1".into(),
-                        name: "web-01".into(),
-                        address: "10.0.1.1".into(),
-                        ssh_port: Some(22),
-                        platform: Some("CentOS 7.9".into()),
-                        nodes: vec!["node-1".into()],
-                        accounts: vec![
-                            AccountRow {
-                                id: "acc-root".into(),
-                                alias: "acc-root".into(),
-                                username: "root".into(),
-                            },
-                            AccountRow {
-                                id: "acc-deploy".into(),
-                                alias: "acc-deploy".into(),
-                                username: "deploy".into(),
-                            },
-                        ],
-                    },
-                    AssetRow {
-                        asset_id: "asset-2".into(),
-                        name: "db-01".into(),
-                        address: "10.0.1.2".into(),
-                        ssh_port: Some(2222),
-                        platform: Some("Ubuntu".into()),
-                        nodes: vec!["node-1".into()],
-                        accounts: vec![AccountRow {
-                            id: "acc-root".into(),
-                            alias: "acc-root".into(),
-                            username: "root".into(),
-                        }],
-                    },
-                ],
-                failed: 0,
-            })
+            progress.send(Reading::Tree(tree, Vec::new())).await.ok();
+            for (id, detail) in details {
+                progress
+                    .send(Reading::Detail {
+                        id,
+                        detail,
+                        requests: Vec::new(),
+                    })
+                    .await
+                    .ok();
+            }
+            if hold {
+                futures::future::pending::<()>().await;
+            }
+            Ok(())
         })
     }
 }
 
 /// Open the wizard with the fake bastion reading it.
-fn open_wizard(cx: &mut TestAppContext, handle: WindowHandle<Root>, workspace: &Entity<Workspace>) {
+fn open_wizard(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+    fetcher: FakeBastion,
+) {
     let workspace = workspace.clone();
     in_frame(cx, handle, |window, cx| {
         workspace.update(cx, |workspace, cx| {
-            workspace.open_jumpserver_import(std::sync::Arc::new(FakeBastion), window, cx)
+            workspace.open_jumpserver_import(std::sync::Arc::new(fetcher), window, cx)
         });
     });
 }
@@ -117,8 +167,8 @@ fn fill_form(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
     });
 }
 
-/// Connect, pick the first organization, read its assets, and wait for
-/// the rows.
+/// Connect, pick the first organization, read its assets, and wait for the
+/// rows.
 async fn read_rows(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
     in_frame(cx, handle, |window, cx| window.click("jms-connect", cx));
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
@@ -139,19 +189,17 @@ async fn assets_are_imported_as_hosts_entered_through_the_bastion(cx: &mut TestA
     let secrets = Arc::new(InMemorySecretStore::default());
     let store = HostStore::empty().with_secrets(secrets.clone());
     let (handle, workspace) = open_workspace_with_store(cx, store);
-    open_wizard(cx, handle, &workspace);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
     fill_form(cx, handle);
     read_rows(cx, handle).await;
 
-    // Two assets, the first at two accounts: three rows, the first account
-    // of each picked and the second left unchecked; the group is the
-    // node's path. Sorted by group then name: db-01, web-01（deploy）,
-    // web-01（root）.
     in_frame(cx, handle, |window, _| {
+        // Group order then name: db-01, then web-01's two accounts. The
+        // first account of each asset is picked, the second is not.
         let picked: Vec<_> = (0..3usize)
             .map(|ix| window.find(("jms-select", ix)).checked())
             .collect();
-        assert_eq!(picked, [Some(true), Some(false), Some(true)]);
+        assert_eq!(picked, [Some(true), Some(true), Some(false)]);
         assert_eq!(window.find("jms-select-all").checked(), Some(false));
         assert_eq!(window.find(("jms-status", 0usize)).label(), Some("新主机"));
         // The group is an editable field: its value is the node's path.
@@ -167,8 +215,7 @@ async fn assets_are_imported_as_hosts_entered_through_the_bastion(cx: &mut TestA
     workspace.read_with(cx, |workspace, cx| {
         let store = workspace.store().read(cx);
         let hosts = store.hosts();
-        // The unchecked account of web-01 is left out; row order is by
-        // group then name, so db-01 comes before web-01.
+        // The unchecked account of web-01 is left out.
         let names: Vec<&str> = hosts.iter().map(|host| host.name.as_ref()).collect();
         assert!(names.contains(&"db-01"), "{names:?}");
         assert!(names.contains(&"web-01（root）"), "{names:?}");
@@ -245,7 +292,7 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
         ))),
     );
     let (handle, workspace) = open_workspace_with_store(cx, store);
-    open_wizard(cx, handle, &workspace);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
     fill_form(cx, handle);
     read_rows(cx, handle).await;
 
@@ -275,6 +322,123 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
         assert_eq!(names.len(), 2, "{names:?}");
         assert_eq!(store.jumpserver_servers().len(), 1, "no twin source");
     });
+}
+
+/// What a slow bastion looks like: the tree is in, the table shows every
+/// asset, and the accounts come one asset at a time. What has come can be
+/// imported before the rest is.
+#[gpui_kit::test]
+async fn what_has_been_read_can_be_imported_before_the_rest_is(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets);
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(
+        cx,
+        handle,
+        &workspace,
+        FakeBastion {
+            // One account read; the second asset waits, and so does the end
+            // of the read.
+            details: vec![(
+                "asset-2".into(),
+                Ok(AssetRow {
+                    accounts: vec![account("acc-root", "root")],
+                    ssh_port: Some(2222),
+                    ..asset("asset-2", "db-01", "10.0.1.2", "Ubuntu")
+                }),
+            )],
+            hold: true,
+            ..FakeBastion::stored()
+        },
+    );
+    fill_form(cx, handle);
+    read_rows(cx, handle).await;
+
+    in_frame(cx, handle, |window, _| {
+        // db-01's accounts are in; web-01's are still being read, and the
+        // table says so rather than keeping a loading page.
+        assert_eq!(window.find(("jms-status", 0usize)).label(), Some("新主机"));
+        assert_eq!(window.find(("jms-status", 1usize)).label(), Some("读取中…"));
+        assert!(window.try_find("jms-status-line").is_some());
+        assert_eq!(window.find(("jms-select", 0usize)).checked(), Some(true));
+    });
+
+    // The import takes what is there: one host, while the rest is read.
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let names: Vec<&str> = store
+            .hosts()
+            .iter()
+            .map(|host| host.name.as_ref())
+            .collect();
+        assert_eq!(names, ["db-01"], "only what was read is imported");
+    });
+}
+
+/// An organization the account has nothing in: the table says so, and
+/// offers the organization step again, instead of a spinner for good.
+#[gpui_kit::test]
+async fn an_empty_organization_says_so(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets);
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(
+        cx,
+        handle,
+        &workspace,
+        FakeBastion {
+            orgs: vec![OrgChoice {
+                id: "org-1".into(),
+                name: "默认组织".into(),
+            }],
+            tree: Fetched::default(),
+            details: Vec::new(),
+            hold: false,
+        },
+    );
+    fill_form(cx, handle);
+    in_frame(cx, handle, |window, cx| window.click("jms-connect", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-empty").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window.try_find("jms-progress").is_none(),
+            "no spinner when nothing was read"
+        );
+        assert!(
+            window.try_find("jms-pick-org").is_some(),
+            "another organization can be chosen"
+        );
+    });
+    in_frame(cx, handle, |window, cx| window.click("jms-pick-org", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-org").is_some()
+    })
+    .await;
+}
+
+/// What the read was doing is on offer: a slow bastion or a failed request
+/// can be told apart without a log file.
+#[gpui_kit::test]
+async fn the_requests_of_a_read_can_be_shown(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets);
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
+    fill_form(cx, handle);
+    read_rows(cx, handle).await;
+    in_frame(cx, handle, |window, cx| window.click("jms-requests", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-requests-detail").is_some()
+    })
+    .await;
 }
 
 #[gpui_kit::test]
@@ -366,12 +530,13 @@ async fn a_real_bastion_imports_through_the_wizards_own_read(cx: &mut TestAppCon
         }
         window.click("jms-connect", cx);
     });
-    // Either the organization step (several organizations) or the
-    // preview's first row (one, or listing was refused).
-    cx.wait_for(handle.into(), Duration::from_secs(30), |window, cx| {
+    // Either the organization step (several organizations) or the first
+    // row, as soon as the tree is in.
+    cx.wait_for(handle.into(), Duration::from_secs(60), |window, cx| {
         window.render_frame(cx);
         window.try_find("jms-next").is_some()
             || window.try_find(("jms-status", 0usize)).is_some()
+            || window.try_find("jms-empty").is_some()
             || window.try_find("jms-error").is_some()
     })
     .await;
@@ -380,15 +545,21 @@ async fn a_real_bastion_imports_through_the_wizards_own_read(cx: &mut TestAppCon
             window.try_find("jms-error").is_none(),
             "the bastion refused the read"
         );
+        assert!(
+            window.try_find("jms-empty").is_none(),
+            "the account sees no asset at all"
+        );
     });
     if in_frame(cx, handle, |window, _| {
         window.try_find("jms-next").is_some()
     }) {
         in_frame(cx, handle, |window, cx| window.click("jms-next", cx));
     }
-    cx.wait_for(handle.into(), Duration::from_secs(30), |window, cx| {
+    // Every asset's accounts read: the status line goes when they are in.
+    cx.wait_for(handle.into(), Duration::from_secs(300), |window, cx| {
         window.render_frame(cx);
         window.try_find(("jms-status", 0usize)).is_some()
+            && window.try_find("jms-status-line").is_none()
     })
     .await;
     in_frame(cx, handle, |window, cx| window.click("commit", cx));

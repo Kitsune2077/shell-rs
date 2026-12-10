@@ -5,9 +5,11 @@
 //! `jumpserver`): the connection mints a connection token there, and the
 //! assets' own logins are never read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _,
@@ -25,6 +27,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use shellrs_jumpserver::Trace;
 use zeroize::Zeroizing;
 
 use crate::host::{
@@ -36,7 +39,7 @@ use crate::shared::{dismiss_form_error, form_error_notification};
 
 use super::describe::FetchError;
 use super::fetch::{
-    AccountRow, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice, Reading,
+    AccountRow, AssetRow, Auth, Credentials, Fetched, JumpServerFetch, OrgChoice, Read, Reading,
 };
 
 /// What an import added, for the workspace to count and report.
@@ -55,31 +58,61 @@ pub type ImportHandler = Rc<dyn Fn(ImportOutcome, &mut Window, &mut App)>;
 /// rest out alike, so rows without inputs must not be shorter.
 const ROW_HEIGHT: f32 = 2.75;
 
-/// How a row of the preview stands: one asset at one account, with what
-/// the user made of it.
-struct Row {
+/// How many requests the table keeps to show: what a read was doing
+/// lately, not its whole history.
+const REQUESTS_KEPT: usize = 12;
+
+/// One asset of the tree, and what has been read of it.
+struct Entry {
     asset: AssetRow,
+    /// The group path the tree put it under.
+    group: String,
+    /// The checkbox while its accounts are not read yet: whether the asset
+    /// is to be imported, its first account picked once they are.
+    want: bool,
+    /// How the reading of its accounts stands.
+    read: Detail,
+    /// One for each account it may be entered by; empty until they are read.
+    lines: Vec<Line>,
+}
+
+/// How the reading of one asset's accounts stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Detail {
+    /// Still being read: the row shows the asset and says so.
+    Pending,
+    /// It could not be read: the row says so, and imports nothing.
+    Failed,
+    Done,
+}
+
+/// One account of an asset whose detail was read: one row, and the host
+/// the import makes of it.
+struct Line {
     account: AccountRow,
     selected: bool,
-    name: String,
-    group: String,
     /// A host of this source at this asset and account is already saved.
     existing: bool,
+    /// The name and the group as they stand, typed or not.
+    name: String,
+    group: String,
+    /// Made the first time the line is drawn: a bastion can name thousands
+    /// of assets, and each input holds window listeners of its own.
+    editors: Option<RowEditors>,
 }
 
-impl Row {
-    fn will_import(&self) -> bool {
-        self.selected && !self.existing
-    }
-}
-
-/// A row's inputs, made the first time the row is drawn: a bastion can
-/// name thousands of assets, and each input holds window listeners of its
-/// own.
 struct RowEditors {
     name: Entity<InputState>,
     group: Entity<InputState>,
     _subscriptions: [Subscription; 2],
+}
+
+/// Where a row of the table is: the asset, and which of its accounts
+/// (`None` for an asset whose accounts are not read, or could not be).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    entry: usize,
+    line: Option<usize>,
 }
 
 /// Which step of the wizard the dialog shows.
@@ -105,8 +138,8 @@ pub struct JumpServerDialog {
     fetcher: Arc<dyn JumpServerFetch>,
     step: Step,
     working: Option<Working>,
-    /// How far the read of the assets has come: the list, then `12 / 534`.
-    progress: Option<Reading>,
+    /// When the read of the assets began, to say how long it has taken.
+    started: Option<Instant>,
     /// What went wrong, said under the form.
     error: Option<SharedString>,
     /// The saved sources, by id, as the 源 field offers them; the new one
@@ -123,12 +156,26 @@ pub struct JumpServerDialog {
     secret: Entity<InputState>,
     orgs: Vec<OrgChoice>,
     org: Entity<SelectState<Vec<SharedString>>>,
-    /// The group each node's id stands for.
-    groups: HashMap<String, String>,
-    rows: Vec<Row>,
-    editors: HashMap<usize, RowEditors>,
+    /// Every asset the tree named, in the order the table shows them; a
+    /// row is one account of one of them.
+    entries: Vec<Entry>,
+    /// What each row of the table is, from `entries`.
+    rows: Vec<Place>,
+    /// The assets and accounts this source has hosts of already, as the
+    /// read began.
+    saved: HashSet<(String, String)>,
+    /// Assets whose detail named no SSH protocol (a database, an RDP
+    /// host): not listed, and counted at the end.
+    unusable: usize,
+    /// The requests the read made lately, the last few, and whether the
+    /// table says them: what a slow or failed read was doing.
+    requests: VecDeque<Trace>,
+    show_requests: bool,
     scroll: UniformListScrollHandle,
     _reads: Vec<Task<()>>,
+    /// Set when the dialog is dropped: the read stops between two assets,
+    /// and no background worker stays on it for a bastion that is slow.
+    stop: Arc<AtomicBool>,
     _locale: Subscription,
     _choices: [Subscription; 2],
 }
@@ -189,7 +236,7 @@ impl JumpServerDialog {
             fetcher,
             step: Step::Form,
             working: None,
-            progress: None,
+            started: None,
             error: None,
             sources,
             source,
@@ -201,11 +248,15 @@ impl JumpServerDialog {
             secret: cx.new(|cx| InputState::new(window, cx)),
             orgs: Vec::new(),
             org,
-            groups: HashMap::new(),
+            entries: Vec::new(),
             rows: Vec::new(),
-            editors: HashMap::new(),
+            saved: HashSet::new(),
+            unusable: 0,
+            requests: VecDeque::new(),
+            show_requests: false,
             scroll: UniformListScrollHandle::new(),
             _reads: Vec::new(),
+            stop: Arc::new(AtomicBool::new(false)),
             _locale: locale,
             _choices: [source_choice, auth_choice],
         };
@@ -371,32 +422,31 @@ impl JumpServerDialog {
         cx.notify();
     }
 
-    /// Read the assets of the chosen organization, telling the progress as
-    /// it goes.
+    /// Read the assets of the chosen organization. The tree comes first
+    /// and is shown at once; each asset's accounts follow, one row each,
+    /// and what has come can be imported while the rest is being read.
     fn read_assets(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.form_snapshot(cx);
         let org = self.chosen_org(cx).map(|org| org.id);
+        self.saved = self.saved_accounts(cx);
+        let deferred: Vec<String> = self.saved.iter().map(|(asset, _)| asset.clone()).collect();
         self.step = Step::Preview;
         self.working = Some(Working::Assets);
-        self.progress = None;
+        self.started = Some(Instant::now());
         self.error = None;
+        self.entries.clear();
+        self.rows.clear();
+        self.unusable = 0;
+        self.requests.clear();
+        self.stop = Arc::new(AtomicBool::new(false));
         let fetcher = self.fetcher.clone();
+        let stop = self.stop.clone();
         let (progress, lines) = async_channel::unbounded::<Reading>();
-        // Each line the fetch tells lands in the dialog as it lands; the
-        // channel closes when the fetch ends. Lines that arrive together
-        // are shown as the last of them, so a big organization does not
-        // make a repaint per asset.
+        // Each thing the fetch tells lands in the dialog as it lands; the
+        // channel closes when the fetch ends.
         self._reads.push(cx.spawn(async move |this, cx| {
-            while let Ok(line) = lines.recv().await {
-                let mut latest = line;
-                while let Ok(next) = lines.try_recv() {
-                    latest = next;
-                }
-                this.update(cx, |this, cx| {
-                    this.progress = Some(latest);
-                    cx.notify();
-                })
-                .ok();
+            while let Ok(reading) = lines.recv().await {
+                this.update(cx, |this, cx| this.got(reading, cx)).ok();
             }
         }));
         self._reads.push(cx.spawn(async move |this, cx| {
@@ -404,52 +454,277 @@ impl JumpServerDialog {
                 .background_spawn(async move {
                     let mut credentials = resolve_credentials(snapshot)?;
                     credentials.org = org;
-                    Ok::<_, SharedString>(fetcher.fetch(credentials, progress).await)
+                    let read = Read {
+                        credentials,
+                        defer: deferred,
+                        stop,
+                    };
+                    Ok::<_, SharedString>(fetcher.fetch(read, progress).await)
                 })
                 .await;
-            this.update(cx, |this, cx| match outcome {
-                Err(message) => {
-                    this.working = None;
-                    this.progress = None;
-                    this.step = Step::Form;
-                    this.error = Some(message);
-                    cx.notify();
-                }
-                Ok(fetched) => this.got_fetch(fetched, cx),
+            this.update(cx, |this, cx| {
+                let result = match outcome {
+                    Ok(result) => result,
+                    // The form's own reason, when it was the form that
+                    // stopped the read (no secret, no address).
+                    Err(message) => Err(FetchError::Unreachable {
+                        message: message.to_string(),
+                    }),
+                };
+                this.finished(result, cx)
             })
             .ok();
+        }));
+        // The elapsed time in the status line moves while the read is on.
+        self._reads.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let reading = this
+                    .update(cx, |this, cx| {
+                        let reading = this.working == Some(Working::Assets);
+                        if reading {
+                            cx.notify();
+                        }
+                        reading
+                    })
+                    .unwrap_or(false);
+                if !reading {
+                    break;
+                }
+            }
         }));
         cx.notify();
     }
 
-    fn got_fetch(&mut self, fetched: Result<Fetched, FetchError>, cx: &mut Context<Self>) {
-        self.working = None;
-        self.progress = None;
-        match fetched {
-            Err(error) => {
-                self.step = Step::Form;
-                self.error = Some(error.message());
-            }
-            Ok(read) => {
-                self.groups = read
-                    .nodes
-                    .iter()
-                    .map(|node| (node.id.clone(), node.path.clone()))
-                    .collect();
-                self.rows = preview_rows(&read, self.store.read(cx), self.server_for_rows(cx));
-                self.editors.clear();
-                self.step = Step::Preview;
-                // Some details could not be read: say so, since those
-                // assets are not in the list to import.
-                if read.failed > 0 {
-                    self.error = Some(t!(
-                        "jumpserver.preview.partial",
-                        count = read.failed.to_string()
-                    ));
+    /// The assets and accounts this source has hosts of already, as
+    /// `(asset, account)` with the account by its alias and by its id: a
+    /// host imported before the alias was known keeps the id.
+    fn saved_accounts(&self, cx: &App) -> HashSet<(String, String)> {
+        let Some(server) = self.server_for_rows(cx) else {
+            return HashSet::new();
+        };
+        self.store
+            .read(cx)
+            .hosts()
+            .iter()
+            .filter_map(|host| match &host.route {
+                Route::JumpServer(jump) if jump.server == server => {
+                    Some((jump.asset.to_string(), jump.account.to_string()))
                 }
-            }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One thing the read told.
+    fn got(&mut self, reading: Reading, cx: &mut Context<Self>) {
+        match reading {
+            Reading::Tree(fetched, requests) => self.got_tree(fetched, requests),
+            Reading::Detail {
+                id,
+                detail,
+                requests,
+            } => self.got_detail(&id, detail, requests),
+            Reading::Requests(requests) => self.keep(requests),
         }
         cx.notify();
+    }
+
+    /// The tree: every asset, shown at once, each waiting for its accounts.
+    fn got_tree(&mut self, fetched: Fetched, requests: Vec<Trace>) {
+        self.keep(requests);
+        let groups: HashMap<String, String> = fetched
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.path.clone()))
+            .collect();
+        let mut entries: Vec<Entry> = fetched
+            .assets
+            .into_iter()
+            .map(|asset| {
+                let group = asset
+                    .nodes
+                    .first()
+                    .and_then(|node| groups.get(node))
+                    .cloned()
+                    .unwrap_or_default();
+                Entry {
+                    asset,
+                    group,
+                    want: true,
+                    read: Detail::Pending,
+                    lines: Vec::new(),
+                }
+            })
+            .collect();
+        // In group order, then by name, set once: the rows keep their
+        // places as the accounts come in under them.
+        entries.sort_by(|left, right| {
+            (&left.group, &left.asset.name, &left.asset.asset_id).cmp(&(
+                &right.group,
+                &right.asset.name,
+                &right.asset.asset_id,
+            ))
+        });
+        self.entries = entries;
+        self.index_rows();
+    }
+
+    /// One asset's accounts: its row becomes one row for each of them. An
+    /// asset that serves no SSH protocol is nothing to import, and is not
+    /// listed.
+    fn got_detail(&mut self, id: &str, detail: Result<AssetRow, FetchError>, requests: Vec<Trace>) {
+        self.keep(requests);
+        let Some(ix) = self
+            .entries
+            .iter()
+            .position(|entry| entry.asset.asset_id == id)
+        else {
+            return;
+        };
+        let (want, group) = {
+            let entry = &self.entries[ix];
+            (entry.want, entry.group.clone())
+        };
+        match detail {
+            Err(_) => self.entries[ix].read = Detail::Failed,
+            Ok(asset) if asset.ssh_port.is_none() => {
+                self.entries.remove(ix);
+                self.unusable += 1;
+            }
+            Ok(asset) => {
+                let several = asset.accounts.len() > 1;
+                let lines = asset
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, account)| {
+                        // The first account is picked, as the checkbox on
+                        // the waiting row stood; the rest are left to pick.
+                        let existing = self
+                            .saved
+                            .contains(&(asset.asset_id.clone(), account.alias.clone()))
+                            || self
+                                .saved
+                                .contains(&(asset.asset_id.clone(), account.id.clone()));
+                        Line {
+                            selected: want && ix == 0 && !existing,
+                            existing,
+                            name: row_name(&asset, account, several),
+                            group: group.clone(),
+                            account: account.clone(),
+                            editors: None,
+                        }
+                    })
+                    .collect();
+                let entry = &mut self.entries[ix];
+                entry.lines = lines;
+                entry.asset = asset;
+                entry.read = Detail::Done;
+            }
+        }
+        self.index_rows();
+    }
+
+    /// The requests the read made, the last few.
+    fn keep(&mut self, requests: Vec<Trace>) {
+        self.requests.extend(requests);
+        while self.requests.len() > REQUESTS_KEPT {
+            self.requests.pop_front();
+        }
+    }
+
+    /// What each row of the table is: every account of an asset whose
+    /// accounts were read, and one waiting or failed row for each other.
+    fn index_rows(&mut self) {
+        self.rows.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.lines.is_empty() {
+                self.rows.push(Place {
+                    entry: index,
+                    line: None,
+                });
+            } else {
+                self.rows.extend((0..entry.lines.len()).map(|line| Place {
+                    entry: index,
+                    line: Some(line),
+                }));
+            }
+        }
+    }
+
+    /// The read is over. A tree that could not be read is an error under
+    /// the form; accounts that could not be read are said above the table,
+    /// which keeps what did come.
+    fn finished(&mut self, result: Result<(), FetchError>, cx: &mut Context<Self>) {
+        self.working = None;
+        self.started = None;
+        let failed = self
+            .entries
+            .iter()
+            .filter(|entry| entry.read == Detail::Failed)
+            .count();
+        if self.entries.is_empty()
+            && self.unusable == 0
+            && let Err(error) = &result
+        {
+            self.step = Step::Form;
+            self.error = Some(error.message());
+            cx.notify();
+            return;
+        }
+        let mut said: Vec<String> = Vec::new();
+        if let Err(error) = &result {
+            said.push(error.message().to_string());
+        }
+        if failed > 0 {
+            said.push(t!("jumpserver.preview.partial", count = failed.to_string()).to_string());
+        }
+        if self.unusable > 0 {
+            said.push(
+                t!(
+                    "jumpserver.preview.no_ssh",
+                    count = self.unusable.to_string()
+                )
+                .to_string(),
+            );
+        }
+        self.error = (!said.is_empty()).then(|| SharedString::from(said.join(" ")));
+        cx.notify();
+    }
+
+    /// Back to the organization step: an organization that held nothing is
+    /// not the only one the account may have.
+    fn pick_org(&mut self, cx: &mut Context<Self>) {
+        self.working = None;
+        self.error = None;
+        self.step = Step::Orgs;
+        cx.notify();
+    }
+
+    /// How many rows can be ticked: the accounts not imported already, and
+    /// the assets still waiting for theirs.
+    fn selectable(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| match entry.read {
+                Detail::Pending => 1,
+                _ => entry.lines.iter().filter(|line| !line.existing).count(),
+            })
+            .sum()
+    }
+
+    /// How far the accounts have come: the assets read, and all there are.
+    fn accounted(&self) -> (usize, usize) {
+        let done = self
+            .entries
+            .iter()
+            .filter(|entry| entry.read != Detail::Pending)
+            .count()
+            + self.unusable;
+        (done, self.entries.len() + self.unusable)
     }
 
     /// The source the preview's 已导入 rows are told against: the one
@@ -472,14 +747,87 @@ impl JumpServerDialog {
 
     /// How many hosts the commit button would import.
     fn import_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.will_import()).count()
+        self.importing().len()
+    }
+
+    /// The lines the import would write, with the assets they belong to.
+    fn importing(&self) -> Vec<(&Entry, &Line)> {
+        self.entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .lines
+                    .iter()
+                    .filter(|line| line.will_import())
+                    .map(move |line| (entry, line))
+            })
+            .collect()
     }
 
     fn set_all_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
-        for row in self.rows.iter_mut().filter(|row| !row.existing) {
-            row.selected = selected;
+        for entry in &mut self.entries {
+            entry.want = selected;
+            for line in &mut entry.lines {
+                if !line.existing {
+                    line.selected = selected;
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// The checkbox of a row: an asset's while its accounts are not read,
+    /// one account's after.
+    fn set_selected(
+        &mut self,
+        asset: &str,
+        line: Option<usize>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.asset.asset_id == asset)
+        {
+            match line {
+                Some(line) => {
+                    if let Some(line) = entry.lines.get_mut(line)
+                        && !line.existing
+                    {
+                        line.selected = selected;
+                    }
+                }
+                None if entry.read == Detail::Pending => entry.want = selected,
+                None => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Find a line by what it is — its asset, and which account of it —
+    /// and change it. Rows take their places as the accounts come in, so
+    /// where a line stands is not what it is.
+    fn change_line(
+        &mut self,
+        asset: &str,
+        line: usize,
+        change: impl FnOnce(&mut Line),
+    ) -> Option<usize> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.asset.asset_id == asset)?;
+        if let Some(line) = entry.lines.get_mut(line) {
+            change(line);
+        }
+        let entry = self
+            .entries
+            .iter()
+            .position(|entry| entry.asset.asset_id == asset)?;
+        self.rows
+            .iter()
+            .position(|place| place.entry == entry && place.line == Some(line))
     }
 
     /// Check the rows and write them: the source, its secret, then every
@@ -502,25 +850,24 @@ impl JumpServerDialog {
         let typed = self.secret.read(cx).value().to_string();
         let typed = (!typed.is_empty()).then_some(typed);
         let org = self.chosen_org(cx);
-        let rows: Vec<&Row> = self.rows.iter().filter(|row| row.will_import()).collect();
+        let rows = self.importing();
         // The drafts, checked before anything is written: a row whose
         // group cannot be made or whose draft is broken says so and stops
         // the import, as an import of files does. The source they are
         // entered through is named after that check: it comes second, so
         // nothing is left behind when a row does not pass.
-        for row in &rows {
-            let group = self.group_of(row);
-            if let Err(error) = self.store.read(cx).resolve_group_path(&group) {
+        for (entry, line) in &rows {
+            if let Err(error) = self.store.read(cx).resolve_group_path(&line.group) {
                 use crate::host::GroupPathError;
                 let message = match error {
                     GroupPathError::EmptyLevel { path } => t!(
                         "host.import.error.group_empty_level",
-                        name = row.name.as_str(),
+                        name = line.name.as_str(),
                         path = path
                     ),
                     GroupPathError::Ambiguous { count, path } => t!(
                         "host.import.error.group_ambiguous",
-                        name = row.name.as_str(),
+                        name = line.name.as_str(),
                         count = count,
                         path = path
                     ),
@@ -528,7 +875,7 @@ impl JumpServerDialog {
                 window.push_notification(form_error_notification(message), cx);
                 return false;
             }
-            if let Err(error) = host_draft(row, JumpServerServerId(0)).0.validated() {
+            if let Err(error) = host_draft(entry, line, JumpServerServerId(0)).0.validated() {
                 window.push_notification(form_error_notification(error.message()), cx);
                 return false;
             }
@@ -577,8 +924,10 @@ impl JumpServerDialog {
                 });
             }
         }
-        let drafts: Vec<(HostDraft, String, Option<HostOs>)> =
-            rows.iter().map(|row| host_draft(row, server_id)).collect();
+        let drafts: Vec<(HostDraft, String, Option<HostOs>)> = rows
+            .iter()
+            .map(|(entry, line)| host_draft(entry, line, server_id))
+            .collect();
         // Every host of the import, in one go.
         let (_, failures) = self.store.update(cx, |store, cx| {
             store.capture_failures(cx, |store, cx| {
@@ -608,27 +957,30 @@ impl JumpServerDialog {
         true
     }
 
-    /// The group path a row lands in: its node's, `Default/Prod/DB`.
-    fn group_of(&self, row: &Row) -> String {
-        row.asset
-            .nodes
-            .first()
-            .and_then(|node| self.groups.get(node))
-            .cloned()
-            .unwrap_or_default()
-    }
-
+    /// The inputs of one row, made the first time it is drawn: a bastion
+    /// can name thousands of assets, and each input holds window listeners
+    /// of its own. A row already imported keeps plain text.
     fn make_editors(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(ix) else {
+        let Some(place) = self.rows.get(ix).copied() else {
             return;
         };
-        if row.existing || self.editors.contains_key(&ix) {
+        let Some(entry) = self.entries.get(place.entry) else {
+            return;
+        };
+        let Some(line_ix) = place.line else {
+            return;
+        };
+        let Some(line) = entry.lines.get(line_ix) else {
+            return;
+        };
+        if line.existing || line.editors.is_some() {
             return;
         }
-        let (name, group) = (row.name.clone(), self.group_of(row));
+        let (asset_id, address) = (entry.asset.asset_id.clone(), entry.asset.address.clone());
+        let (name, group) = (line.name.clone(), line.group.clone());
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(row.asset.address.clone())
+                .placeholder(address)
                 .default_value(name)
         });
         let group = cx.new(|cx| {
@@ -637,39 +989,61 @@ impl JumpServerDialog {
                 .default_value(group)
         });
         let subscriptions = [
-            self.watch(&name, ix, |row, value| row.name = value, cx),
-            self.watch(&group, ix, |row, value| row.group = value, cx),
+            self.watch(
+                &name,
+                &asset_id,
+                line_ix,
+                |line, value| line.name = value,
+                cx,
+            ),
+            self.watch(
+                &group,
+                &asset_id,
+                line_ix,
+                |line, value| line.group = value,
+                cx,
+            ),
         ];
-        self.editors.insert(
-            ix,
-            RowEditors {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.asset.asset_id == asset_id)
+            && let Some(line) = entry.lines.get_mut(line_ix)
+        {
+            line.editors = Some(RowEditors {
                 name,
                 group,
                 _subscriptions: subscriptions,
-            },
-        );
+            });
+        }
     }
 
-    /// Write an input's text into its row as it is typed, and keep the row
-    /// in view when Tab reaches it.
+    /// Write an input's text into its line as it is typed, and keep the
+    /// line in view when Tab reaches it. A line is found by what it is,
+    /// not by where it stands: rows take their places as the accounts come
+    /// in.
     fn watch(
         &self,
         input: &Entity<InputState>,
-        ix: usize,
-        write: fn(&mut Row, String),
+        asset: &str,
+        line: usize,
+        write: fn(&mut Line, String),
         cx: &mut Context<Self>,
     ) -> Subscription {
+        let asset = asset.to_string();
         cx.subscribe(
             input,
             move |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     let value = input.read(cx).value().to_string();
-                    if let Some(row) = this.rows.get_mut(ix) {
-                        write(row, value);
-                    }
+                    this.change_line(&asset, line, |line| write(line, value));
                     cx.notify();
                 }
-                InputEvent::Focus => this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest),
+                InputEvent::Focus => {
+                    if let Some(ix) = this.change_line(&asset, line, |_| {}) {
+                        this.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                    }
+                }
                 _ => {}
             },
         )
@@ -751,16 +1125,8 @@ impl JumpServerDialog {
             )
     }
 
-    /// What stands where the rows will be, while they are read.
+    /// What stands where the rows will be, while the tree is read.
     fn render_progress(&self, cx: &App) -> impl IntoElement {
-        let text = match (&self.progress, self.working) {
-            (Some(Reading::Details { done, total }), _) => t!(
-                "jumpserver.preview.counting",
-                progress = format!("{done} / {total}")
-            ),
-            (Some(Reading::List), _) => t!("jumpserver.preview.reading_list"),
-            _ => t!("jumpserver.preview.loading"),
-        };
         h_flex()
             .id("jms-progress")
             .test_support()
@@ -769,11 +1135,135 @@ impl JumpServerDialog {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(Spinner::new().small())
-            .child(text)
+            .child(t!("jumpserver.preview.loading"))
+    }
+
+    /// What stands above the table while the accounts are read: how far
+    /// they have come, and how long it has taken.
+    fn render_status(&self, cx: &App) -> impl IntoElement {
+        let (done, total) = self.accounted();
+        let elapsed = self
+            .started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or_default();
+        h_flex()
+            .id("jms-status-line")
+            .test_support()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Spinner::new().small())
+            .child(t!(
+                "jumpserver.preview.reading_accounts",
+                done = done.to_string(),
+                total = total.to_string(),
+                elapsed = elapsed_text(elapsed)
+            ))
+    }
+
+    /// Nothing was read: say so, and where to look, rather than leave the
+    /// loading spinner turning for good.
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let orgs = !self.orgs.is_empty();
+        v_flex()
+            .id("jms-empty")
+            .test_support()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_sm()
+            .child(
+                div()
+                    .text_color(theme.foreground)
+                    .child(t!("jumpserver.preview.empty.title")),
+            )
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(t!("jumpserver.preview.empty.hint")),
+            )
+            .when(orgs, |view| {
+                view.child(
+                    Button::new("jms-pick-org")
+                        .ghost()
+                        .small()
+                        .label(t!("jumpserver.preview.pick_org"))
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_org(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The requests the read made lately: what it was doing when it is
+    /// slow, or when something went wrong, since nothing else says.
+    fn render_requests(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.show_requests;
+        let label = match shown {
+            true => t!("jumpserver.preview.requests.hide"),
+            false => t!("jumpserver.preview.requests.show"),
+        };
+        h_flex().w_full().justify_end().child(
+            Button::new("jms-requests")
+                .ghost()
+                .small()
+                .label(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_requests = !this.show_requests;
+                    cx.notify();
+                })),
+        )
+    }
+
+    fn render_requests_detail(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.show_requests {
+            return None;
+        }
+        let theme = cx.theme();
+        let lines: Vec<SharedString> = self
+            .requests
+            .iter()
+            .rev()
+            .take(6)
+            .map(|trace| trace_text(trace).into())
+            .collect();
+        Some(
+            v_flex()
+                .id("jms-requests-detail")
+                .test_support()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("jms-copy-requests")
+                            .ghost()
+                            .small()
+                            .label(t!("jumpserver.preview.requests.copy"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let text = this
+                                    .requests
+                                    .iter()
+                                    .map(trace_text)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            })),
+                    ),
+                )
+                .children(lines.into_iter().map(|line| {
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(line)
+                })),
+        )
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selectable = self.rows.iter().filter(|row| !row.existing).count();
+        let selectable = self.selectable();
         let all = selectable > 0 && self.import_count() == selectable;
         let theme = cx.theme();
         row_frame(
@@ -804,10 +1294,26 @@ impl JumpServerDialog {
     }
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let row = &self.rows[ix];
+        let Some(place) = self.rows.get(ix).copied() else {
+            return div().into_any_element();
+        };
+        let Some(entry) = self.entries.get(place.entry) else {
+            return div().into_any_element();
+        };
+        let line = place.line.and_then(|line| entry.lines.get(line));
+        let (asset_id, address, port) = (
+            entry.asset.asset_id.clone(),
+            entry.asset.address.clone(),
+            entry.asset.ssh_port,
+        );
+        let asset_name = entry.asset.name.clone();
+        let group_path = entry.group.clone();
+        let existing = line.is_some_and(|line| line.existing);
+        let failed = entry.read == Detail::Failed;
+        let pending = line.is_none() && entry.read == Detail::Pending;
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let editors = self.editors.get(&ix).filter(|_| !row.existing);
+        let danger = theme.danger;
         let text = |id: &'static str, value: String| {
             let full = value.clone();
             div()
@@ -820,71 +1326,91 @@ impl JumpServerDialog {
                 .child(value)
                 .into_any_element()
         };
+        let editors = line
+            .and_then(|line| line.editors.as_ref())
+            .filter(|_| !existing);
+        let name_value = line
+            .map(|line| line.name.clone())
+            .unwrap_or_else(|| asset_name.clone());
+        let label = name_value.clone();
+        let group_value = line
+            .map(|line| line.group.clone())
+            .unwrap_or_else(|| group_path.clone());
         let name = match editors {
             Some(editors) => Input::new(&editors.name)
                 .id(("jms-name", ix))
                 .small()
                 .into_any_element(),
-            None => text("jms-name", row.name.clone()),
+            None => text("jms-name", name_value),
         };
         let group = match editors {
             Some(editors) => Input::new(&editors.group)
                 .id(("jms-group", ix))
                 .small()
                 .into_any_element(),
-            None => text("jms-group", row.group.clone()),
+            None => text("jms-group", group_value),
         };
-        let account = if row.account.username.is_empty() {
-            row.account.alias.clone()
-        } else {
-            row.account.username.clone()
+        // The account cell: the one this row is, or what is being read.
+        let account_text = match (line, entry.read) {
+            (Some(line), _) => match line.account.username.is_empty() {
+                true => line.account.alias.clone(),
+                false => line.account.username.clone(),
+            },
+            (None, Detail::Pending) => t!("jumpserver.preview.pending").to_string(),
+            (None, _) => String::new(),
         };
         let account = div()
             .id(("jms-account", ix))
             .test_support()
-            .aria_label(account.clone())
+            .aria_label(account_text.clone())
             .truncate()
             .text_color(muted)
-            .child(account)
+            .child(account_text)
             .into_any_element();
-        let status = if row.existing {
-            t!("jumpserver.preview.existing")
-        } else {
-            t!("jumpserver.preview.new")
+        // The status: 新增, 已导入, 读取中…, 读取失败.
+        let (status_text, color) = match (line, entry.read) {
+            (Some(line), _) if line.existing => (t!("jumpserver.preview.existing"), Some(muted)),
+            (Some(_), _) => (t!("jumpserver.preview.new"), None),
+            (None, Detail::Pending) => (t!("jumpserver.preview.pending"), Some(muted)),
+            (None, _) => (t!("jumpserver.preview.failed"), Some(danger)),
         };
         let status = div()
             .id(("jms-status", ix))
             .test_support()
-            .aria_label(status.clone())
-            .when(row.existing, |status| status.text_color(muted))
-            .child(status)
+            .aria_label(status_text.clone())
+            .when_some(color, |status, color| status.text_color(color))
+            .child(status_text)
             .into_any_element();
         let address = div()
             .id(("jms-address", ix))
             .test_support()
-            .aria_label(row.asset.address.clone())
+            .aria_label(address.clone())
             .min_w_0()
             .truncate()
             .font_family(theme.mono_font_family.clone())
-            .when(row.existing, |address| address.text_color(muted))
-            .child(row.asset.address.clone())
+            .when(existing || line.is_none(), |address| {
+                address.text_color(muted)
+            })
+            .child(address)
             .into_any_element();
         let port = div()
             .id(("jms-port", ix))
             .font_family(theme.mono_font_family.clone())
-            .when(row.existing, |port| port.text_color(muted))
-            .child(row.asset.ssh_port.unwrap_or(22).to_string())
+            .when(existing || line.is_none(), |port| port.text_color(muted))
+            .child(port.map(|port| port.to_string()).unwrap_or_default())
             .into_any_element();
+        let checked = match line {
+            Some(line) => line.will_import(),
+            None => entry.want && pending,
+        };
+        let key = (asset_id, place.line);
         let checkbox = Checkbox::new(("jms-select", ix))
             .small()
-            .checked(row.will_import())
-            .disabled(row.existing)
-            .accessibility_label(row.name.clone())
+            .checked(checked)
+            .disabled(existing || failed)
+            .accessibility_label(label)
             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                if let Some(row) = this.rows.get_mut(ix) {
-                    row.selected = *checked;
-                }
-                cx.notify();
+                this.set_selected(&key.0, key.1, *checked, cx)
             }))
             .into_any_element();
         // `test_support()` would wrap the frame in an `Observed`; the cells
@@ -903,52 +1429,57 @@ impl JumpServerDialog {
     }
 
     /// The table's box: the header over the rows, or over what stands in
-    /// for them while they are read. Its height does not change, so the
-    /// dialog does not jump.
+    /// for them while they are read, or over what says nothing was read.
+    /// Its height does not change, so the dialog does not jump.
     fn render_table(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rem = window.rem_size();
         let height = (window.viewport_size().height * 0.45)
             .max(rems(10.).to_pixels(rem))
             .min(rems(26.).to_pixels(rem));
         let reading = self.working == Some(Working::Assets);
+        let waiting = reading && self.entries.is_empty();
+        let content: AnyElement = if waiting {
+            self.render_progress(cx).into_any_element()
+        } else if self.entries.is_empty() {
+            self.render_empty(cx)
+        } else {
+            uniform_list(
+                "jms-list",
+                self.rows.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                    range
+                        .map(|ix| {
+                            this.make_editors(ix, window, cx);
+                            this.render_row(ix, cx)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.scroll)
+            .into_any_element()
+        };
+        let status = (reading && !self.entries.is_empty()).then(|| self.render_status(cx));
         let theme = cx.theme();
+        let (border, radius) = (theme.border, theme.radius);
         let body = div()
             .id("jms-rows")
             .test_support()
             .relative()
             .flex_1()
             .min_h_0()
-            .map(|body| {
-                if reading || self.rows.is_empty() {
-                    body.child(self.render_progress(cx))
-                } else {
-                    body.child(
-                        uniform_list(
-                            "jms-list",
-                            self.rows.len(),
-                            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                                range
-                                    .map(|ix| {
-                                        this.make_editors(ix, window, cx);
-                                        this.render_row(ix, cx)
-                                    })
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.scroll),
-                    )
-                }
-            })
+            .child(content)
             .vertical_scrollbar(&self.scroll);
-        v_flex()
-            .h(height)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius)
-            .overflow_hidden()
-            .child(self.render_header(cx))
-            .child(body)
+        v_flex().gap_1().children(status).child(
+            v_flex()
+                .h(height)
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .overflow_hidden()
+                .child(self.render_header(cx))
+                .child(body),
+        )
     }
 
     fn render_error(&self, cx: &App) -> Option<impl IntoElement> {
@@ -992,8 +1523,19 @@ impl Render for JumpServerDialog {
                         ),
                     ),
                 ),
-                Step::Preview => view.child(self.render_table(window, cx)),
+                Step::Preview => view
+                    .child(self.render_table(window, cx))
+                    .child(self.render_requests(cx))
+                    .children(self.render_requests_detail(cx)),
             })
+    }
+}
+
+impl Drop for JumpServerDialog {
+    fn drop(&mut self) {
+        // A dialog that closes while a slow bastion is still answering
+        // does not keep a worker on it: the read stops between two assets.
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1118,67 +1660,6 @@ fn resolve_credentials(snapshot: FormSnapshot) -> Result<Credentials, SharedStri
     })
 }
 
-/// The rows a read gives: every asset at every account, in group order,
-/// the first account of each selected and the rest left for the user to
-/// pick, and the ones of the source already saved marked.
-fn preview_rows(read: &Fetched, store: &HostStore, server: Option<JumpServerServerId>) -> Vec<Row> {
-    let groups: HashMap<String, String> = read
-        .nodes
-        .iter()
-        .map(|node| (node.id.clone(), node.path.clone()))
-        .collect();
-    let mut rows = Vec::new();
-    for asset in &read.assets {
-        let group = asset
-            .nodes
-            .first()
-            .and_then(|node| groups.get(node))
-            .cloned()
-            .unwrap_or_default();
-        for (ix, account) in asset.accounts.iter().enumerate() {
-            rows.push(Row {
-                asset: asset.clone(),
-                account: account.clone(),
-                selected: ix == 0,
-                name: row_name(asset, account, asset.accounts.len() > 1),
-                group: group.clone(),
-                existing: false,
-            });
-        }
-    }
-    rows.sort_by(|a, b| (&a.group, &a.name).cmp(&(&b.group, &b.name)));
-    if let Some(server) = server {
-        let saved: Vec<(u64, &str, &str)> = store
-            .hosts()
-            .iter()
-            .filter_map(|host| match &host.route {
-                Route::JumpServer(jump) => {
-                    Some((jump.server.0, jump.asset.as_ref(), jump.account.as_ref()))
-                }
-                _ => None,
-            })
-            .collect();
-        for row in &mut rows {
-            // A host imported by an earlier version may hold the account's
-            // id where this one holds its alias (or the other way round),
-            // so both spellings count as the same account.
-            row.existing = saved.contains(&(
-                server.0,
-                row.asset.asset_id.as_str(),
-                row.account.alias.as_str(),
-            )) || saved.contains(&(
-                server.0,
-                row.asset.asset_id.as_str(),
-                row.account.id.as_str(),
-            ));
-            if row.existing {
-                row.selected = false;
-            }
-        }
-    }
-    rows
-}
-
 /// A row's name: the asset's, with the account in brackets when the asset
 /// has several, so two rows of one asset do not look alike.
 fn row_name(asset: &AssetRow, account: &AccountRow, several: bool) -> String {
@@ -1193,27 +1674,77 @@ fn row_name(asset: &AssetRow, account: &AccountRow, several: bool) -> String {
     }
 }
 
-/// The host a row adds: at the asset's own address and port, for show and
+impl Line {
+    fn will_import(&self) -> bool {
+        self.selected && !self.existing
+    }
+}
+
+/// A duration as the interface says it: seconds under a minute, minutes
+/// and seconds over.
+fn elapsed_text(seconds: u64) -> String {
+    match seconds {
+        0..=59 => t!(
+            "jumpserver.preview.elapsed_seconds",
+            count = seconds.to_string()
+        )
+        .to_string(),
+        seconds => t!(
+            "jumpserver.preview.elapsed_minutes",
+            minutes = (seconds / 60).to_string(),
+            seconds = (seconds % 60).to_string()
+        )
+        .to_string(),
+    }
+}
+
+/// One request as the table says it: what was asked, what came back, and
+/// how long it took.
+fn trace_text(trace: &Trace) -> String {
+    let target = match trace.target.strip_prefix("/api/v1/") {
+        Some(target) => target,
+        None => trace.target.as_str(),
+    };
+    let status = match trace.status {
+        0 => t!("jumpserver.preview.no_response").to_string(),
+        status => status.to_string(),
+    };
+    let seconds = t!(
+        "jumpserver.preview.seconds",
+        seconds = format!("{:.1}", trace.elapsed.as_secs_f32())
+    );
+    format!("{} {}  {}  {seconds}", trace.method, target, status)
+}
+
+/// The host a line adds: at the asset's own address and port, for show and
 /// for the tree, entered through the bastion, its shell alone (a bastion
 /// serves one channel per connection). The platform the bastion named is
 /// the mark the tree shows: a host behind one is not probed.
-fn host_draft(row: &Row, server: JumpServerServerId) -> (HostDraft, String, Option<HostOs>) {
+fn host_draft(
+    entry: &Entry,
+    line: &Line,
+    server: JumpServerServerId,
+) -> (HostDraft, String, Option<HostOs>) {
     let mut draft = HostDraft::new(
-        row.name.trim().to_string(),
-        row.asset.address.clone(),
-        row.asset.ssh_port.unwrap_or(22),
-        row.account.username.trim().to_string(),
+        line.name.trim().to_string(),
+        entry.asset.address.clone(),
+        entry.asset.ssh_port.unwrap_or(22),
+        line.account.username.trim().to_string(),
         AuthKind::NoPassword,
         None,
     )
     .with_route(Route::JumpServer(JumpServerRoute::new(
         server,
-        row.asset.asset_id.clone(),
-        row.account.alias.clone(),
+        entry.asset.asset_id.clone(),
+        line.account.alias.clone(),
     )));
     draft.shell_only = true;
-    let os = row.asset.platform.as_deref().and_then(host_os_of_platform);
-    (draft, row.group.clone(), os)
+    let os = entry
+        .asset
+        .platform
+        .as_deref()
+        .and_then(host_os_of_platform);
+    (draft, line.group.clone(), os)
 }
 
 /// A saved source's label in the 源 field: its name, with the

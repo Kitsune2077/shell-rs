@@ -34,12 +34,39 @@ struct Stub {
     _handle: JoinHandle<()>,
 }
 
+/// What one request is answered with: its status, its headers, and its
+/// body.
+type Reply = (u16, Vec<(String, String)>, String);
+
 impl Stub {
     fn start(respond: impl Fn(&Recorded) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::serve(Arc::new(move |recorded| {
+            let (status, body) = respond(recorded);
+            (status, Vec::new(), body)
+        }))
+    }
+
+    /// As [`Stub::start`], for an answer with headers of its own.
+    fn with_headers(
+        respond: impl Fn(&Recorded) -> (u16, Vec<(&'static str, String)>, String)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::serve(Arc::new(move |recorded| {
+            let (status, headers, body) = respond(recorded);
+            let headers = headers
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect();
+            (status, headers, body)
+        }))
+    }
+
+    fn serve(respond: Arc<dyn Fn(&Recorded) -> Reply + Send + Sync>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, requests) = mpsc::channel();
-        let respond = Arc::new(respond);
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
@@ -48,9 +75,9 @@ impl Stub {
                 let Some(recorded) = read_request(&mut stream) else {
                     continue;
                 };
-                let (status, body) = respond(&recorded);
+                let (status, headers, body) = respond(&recorded);
                 let _ = sender.send(recorded);
-                write_response(&mut stream, status, &body);
+                write_response(&mut stream, status, &headers, &body);
             }
         });
         Self {
@@ -112,11 +139,19 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
     })
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+fn write_response(stream: &mut TcpStream, status: u16, headers: &[(String, String)], body: &str) {
+    let mut response = format!(
+        "HTTP/1.1 {status} status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in headers {
+        response.push_str(name);
+        response.push_str(": ");
+        response.push_str(value);
+        response.push_str("\r\n");
+    }
+    response.push_str("\r\n");
+    response.push_str(body);
     let _ = stream.write_all(response.as_bytes());
 }
 
@@ -549,6 +584,192 @@ async fn a_pager_that_answers_the_same_page_twice_is_stopped() {
     assert!(matches!(error, Error::BadResponse { .. }), "{error:?}");
 }
 
+/// A page of `count` assets, numbered from `first`, with a `count` of the
+/// envelope that says whatever `says` does.
+fn page_of(count: usize, first: usize, says: usize) -> String {
+    let items = (first..first + count)
+        .map(|i| {
+            format!(r#"{{"id": "a{i}", "name": "web-{i}", "address": "10.0.0.{i}", "nodes": []}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"count": {says}, "next": null, "results": [{items}]}}"#)
+}
+
+#[tokio::test]
+async fn a_stale_count_does_not_end_a_list_early() {
+    // A JumpServer 3 keeps `count` in a cache: a list of 201 has been seen
+    // to answer `count: 1` and no `next` over a full page of 200. The page
+    // is what is followed.
+    let stub = Stub::start(move |recorded| {
+        if recorded.target.contains("offset=0") {
+            (200, page_of(200, 1, 1))
+        } else {
+            (200, page_of(1, 201, 1))
+        }
+    });
+    let client = key_client(&stub.url);
+    let assets = client.assets().await.unwrap();
+    assert_eq!(assets.len(), 201);
+    assert_eq!(assets[200].id, "a201");
+}
+
+/// The tree the web UI reads, as JumpServer 3 and 5 answer it.
+const TREE: &str = r#"[
+ {"id": "1", "name": "Default (2)", "title": "Default (2)", "pId": "",
+  "isParent": true, "open": true,
+  "meta": {"type": "node", "data": {"id": "6209ed9d-4beb-4efc-aff5-76e51f41e191", "key": "1", "value": "Default"}}},
+ {"id": "1:0", "name": "生产 (2)", "title": "生产 (2)", "pId": "1",
+  "isParent": true, "open": false,
+  "meta": {"type": "node", "data": {"id": "4b9e170c-2d06-4fae-9883-50d27831be7f", "key": "1:0", "value": "生产"}}},
+ {"id": "1:0:0", "name": "华东 (2)", "title": "华东 (2)", "pId": "1:0",
+  "isParent": true, "open": false,
+  "meta": {"type": "node", "data": {"id": "f5871dd7-a857-454c-ba97-fa515dfb6e9d", "key": "1:0:0", "value": "华东"}}},
+ {"id": "favorite", "name": "收藏夹 (1)", "title": "收藏夹 (1)", "pId": "",
+  "isParent": true, "open": true,
+  "meta": {"type": "node", "data": {"id": "favorite", "key": "favorite", "value": "收藏夹"}}},
+ {"id": "a1", "name": "web-01", "title": "10.0.0.9", "pId": "1:0:0",
+  "isParent": false, "open": false, "iconSkin": "linux", "chkDisabled": false,
+  "meta": {"type": "asset", "data": {"platform_type": "linux", "org_name": "Default", "sftp": true, "name": "web-01", "address": "10.0.0.9"}}},
+ {"id": "a2", "name": "db-01", "title": "10.0.1.2", "pId": "1:0",
+  "isParent": false, "open": false,
+  "meta": {"type": "asset", "data": {"platform_type": "windows", "org_name": "Default", "sftp": false, "name": "db-01", "address": "10.0.1.2"}}},
+ {"id": "a1", "name": "web-01", "title": "10.0.0.9", "pId": "favorite",
+  "isParent": false, "open": false,
+  "meta": {"type": "asset", "data": {"platform_type": "linux", "org_name": "Default", "sftp": true, "name": "web-01", "address": "10.0.0.9"}}},
+ {"id": "x9", "name": "something new", "pId": "1", "isParent": false,
+  "meta": {"type": "zone", "data": {}}}
+]"#;
+
+#[tokio::test]
+async fn a_tree_is_read_with_its_nodes_and_its_assets() {
+    let stub = Stub::with_headers(move |recorded| {
+        let next = vec![("X-JMS-TREE-OFFSET", "2".to_string())];
+        match recorded.target.contains("offset=0") {
+            true => (200, next, TREE.to_string()),
+            false => (200, next, "[]".to_string()),
+        }
+    });
+    let client = key_client(&stub.url);
+    let tree = client.tree().await.unwrap();
+    // The organization's own node and the favorites are no group.
+    let paths: Vec<&str> = tree.nodes.iter().map(|node| node.path.as_str()).collect();
+    assert_eq!(paths, ["", "生产", "生产/华东", ""]);
+    // An asset in two places is kept once, where it came first.
+    let ids: Vec<&str> = tree.assets.iter().map(|asset| asset.id.as_str()).collect();
+    assert_eq!(ids, ["a1", "a2"]);
+    assert_eq!(tree.assets[0].parent, "1:0:0");
+    assert_eq!(tree.assets[0].address, "10.0.0.9");
+    assert_eq!(tree.assets[0].platform_type.as_deref(), Some("linux"));
+    assert_eq!(tree.assets[1].platform_type.as_deref(), Some("windows"));
+    // The offset the server named is sent back, until a page is empty.
+    let first = stub.received();
+    let second = stub.received();
+    assert!(
+        first
+            .target
+            .ends_with("/nodes/all-with-assets/tree/?offset=0")
+    );
+    assert!(
+        second
+            .target
+            .ends_with("/nodes/all-with-assets/tree/?offset=2")
+    );
+}
+
+#[tokio::test]
+async fn a_tree_with_no_assets_is_one_request() {
+    let stub = Stub::start(move |_| {
+        (200, r#"[{"id": "1", "name": "Default (0)", "pId": "", "isParent": true, "meta": {"type": "node", "data": {"id": "o1", "key": "1", "value": "Default"}}}]"#.into())
+    });
+    let client = key_client(&stub.url);
+    let tree = client.tree().await.unwrap();
+    assert!(tree.assets.is_empty());
+    assert_eq!(tree.nodes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_big_tree_is_followed_to_its_end() {
+    let stub = Stub::with_headers(|recorded| {
+        let offset = recorded
+            .target
+            .rsplit("offset=")
+            .next()
+            .and_then(|offset| offset.parse::<usize>().ok())
+            .unwrap_or(0);
+        let next = match offset {
+            0 => 10_000,
+            10_000 => 10_500,
+            _ => 10_500,
+        };
+        let body = match offset {
+            0 => TREE.to_string(),
+            10_000 => TREE.to_string(),
+            _ => "[]".to_string(),
+        };
+        (200, vec![("X-JMS-TREE-OFFSET", next.to_string())], body)
+    });
+    let client = key_client(&stub.url);
+    let tree = client.tree().await.unwrap();
+    // A page answered twice with the same items is still two pages: the
+    // tree keeps what came, once.
+    assert_eq!(tree.assets.len(), 2);
+    for expected in ["offset=0", "offset=10000", "offset=10500"] {
+        assert!(stub.received().target.contains(expected));
+    }
+}
+
+#[tokio::test]
+async fn the_profile_names_the_organizations_of_an_account_that_may_not_list_them() {
+    // What a JumpServer 3 says in a profile: the root over every
+    // organization, which holds no assets, and the organization itself.
+    let stub = Stub::start(move |_| {
+        (
+            200,
+            r#"{"username": "ops", "workbench_orgs": [
+                {"id": "00000000-0000-0000-0000-000000000000", "name": "所有组织", "is_root": true},
+                {"id": "00000000-0000-0000-0000-000000000002", "name": "Default", "is_default": true},
+                {"id": "00000000-0000-0000-0000-000000000004", "name": "SYSTEM", "internal": true}
+            ]}"#
+                .into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let orgs = client.workbench_orgs().await.unwrap();
+    let ids: Vec<&str> = orgs.iter().map(|org| org.id.as_str()).collect();
+    assert_eq!(ids, ["00000000-0000-0000-0000-000000000002"]);
+}
+
+#[tokio::test]
+async fn every_request_is_kept_in_the_trace() {
+    // A full page, then a page the server does not have.
+    let stub = Stub::start(move |recorded| match recorded.target.contains("offset=0") {
+        true => (200, page_of(200, 1, 400)),
+        false => (404, r#"{"detail": "no page"}"#.into()),
+    });
+    let client = key_client(&stub.url);
+    let (first, fresh) = client.traces_since(0);
+    assert_eq!(first, 0);
+    assert!(fresh.is_empty(), "nothing was asked yet");
+    let error = client.assets().await.unwrap_err();
+    assert!(matches!(error, Error::NotFound), "{error:?}");
+    let (total, fresh) = client.traces_since(first);
+    assert_eq!(total, 2);
+    assert_eq!(fresh.len(), 2);
+    assert_eq!(fresh[0].method, "GET");
+    assert!(
+        fresh[0]
+            .target
+            .ends_with("/perms/users/self/assets/?limit=200&offset=0")
+    );
+    assert_eq!(fresh[0].status, 200);
+    assert_eq!(fresh[1].status, 404);
+    // Asked again from where the last reading stopped: nothing new.
+    let (again, fresh) = client.traces_since(total);
+    assert_eq!(again, total);
+    assert!(fresh.is_empty());
+}
+
 /// The client against a real JumpServer, when one is given in
 /// `SHELLRS_TEST_JMS_URL` / `_USER` / `_PASSWORD` (an account that may
 /// connect to at least one asset); skipped otherwise, as the sync cores'
@@ -583,6 +804,14 @@ async fn a_real_bastion_gives_orgs_assets_and_a_token() {
     }
     eprintln!("[live] nodes…");
     let _nodes = client.nodes().await.unwrap();
+    eprintln!("[live] tree…");
+    let tree = client.tree().await.unwrap();
+    eprintln!(
+        "[live] tree = {} node(s), {} asset(s)",
+        tree.nodes.len(),
+        tree.assets.len()
+    );
+    assert!(!tree.assets.is_empty(), "the tree names no asset");
     eprintln!("[live] assets…");
     let assets = client.assets().await.unwrap();
     eprintln!("[live] assets = {}", assets.len());

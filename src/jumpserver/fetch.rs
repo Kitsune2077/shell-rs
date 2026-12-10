@@ -3,12 +3,23 @@
 //! instead. The dialog never talks HTTP itself, and the secrets pass
 //! through it in one piece, already resolved from the form or the
 //! keychain.
+//!
+//! A read comes in two steps, as the web UI's own does. The tree is one
+//! request, and it names every asset the account may use: the dialog
+//! shows it at once. Each asset's port and accounts are one more request
+//! each, on a JumpServer 3 an uncached permission check, told to the
+//! dialog as they come. A slow bastion so shows its assets first and
+//! fills the accounts in under them, instead of a loading page until the
+//! last of them is read.
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_channel::Sender;
 use futures::future::{BoxFuture, FutureExt as _};
-use shellrs_jumpserver::{Asset, Org};
+use shellrs_jumpserver::{Asset, AssetDetail, AssetTree, Org, Trace};
 use zeroize::Zeroizing;
 
 use super::describe::FetchError;
@@ -18,15 +29,12 @@ use super::describe::FetchError;
 /// air; not so many that a small server is asked to do more than it can.
 const DETAILS_AT_ONCE: usize = 8;
 
-/// The node tree only names the groups: it is given this long beside the
-/// details, and the read carries on without it.
-const NODES_BUDGET: Duration = Duration::from_secs(30);
-
 /// Run `future` on a runtime of its own, on the calling thread: the
 /// wizard runs on the app's background executor, which is not Tokio, and
 /// the JumpServer client's HTTP calls need one. It is the same shape as
 /// the SSH core's workers, which block a worker thread on a runtime for
-/// their whole job; a read blocks one background worker at a time.
+/// their whole job; a read blocks one background worker at a time, and
+/// ends between two assets when the dialog says stop.
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -69,6 +77,17 @@ pub enum Auth {
     },
 }
 
+/// How a read of the assets is asked for.
+pub struct Read {
+    pub credentials: Credentials,
+    /// The ids of assets this source has hosts of already. Their details
+    /// are read last, so importing again reaches the new ones at once.
+    pub defer: Vec<String>,
+    /// Set by the dialog when it is done with the read: no asset is asked
+    /// for after the ones in the air.
+    pub stop: Arc<AtomicBool>,
+}
+
 /// One organization the account belongs to, as the org step offers them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrgChoice {
@@ -89,18 +108,22 @@ impl From<&Org> for OrgChoice {
     }
 }
 
-/// An asset the user may connect to, with the accounts to enter it by.
+/// An asset the user may connect to. As the tree names it there are no
+/// port and no accounts yet; a detail fills them in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetRow {
     pub asset_id: String,
     pub name: String,
     pub address: String,
+    /// `None` until the asset's detail was read.
     pub ssh_port: Option<u16>,
-    /// The platform's name at the bastion (`Linux`, `CentOS`, `Windows`),
-    /// for the mark in the host tree.
+    /// The platform at the bastion, for the mark in the host tree: its
+    /// type as the tree says it (`linux`), or its name as the detail does
+    /// (`CentOS 7.9`).
     pub platform: Option<String>,
     /// The ids of the nodes the asset sits in, for its group.
     pub nodes: Vec<String>,
+    /// Empty until the asset's detail was read.
     pub accounts: Vec<AccountRow>,
 }
 
@@ -124,31 +147,29 @@ pub struct OrgNode {
     pub path: String,
 }
 
-/// How far one read has come, for the dialog's loading page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reading {
-    /// The asset list itself is being read.
-    List,
-    /// `done` of `total` assets have had their detail (port, accounts)
-    /// read.
-    Details { done: usize, total: usize },
-}
-
-/// Everything one organization gave: its nodes, for the groups, and its
-/// assets with their accounts.
+/// One organization's tree as the wizard shows it before any detail is
+/// read: its nodes, for the groups, and its assets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fetched {
     pub nodes: Vec<OrgNode>,
     pub assets: Vec<AssetRow>,
-    /// Assets whose detail could not be read: they are not in `assets`,
-    /// and the dialog says so rather than quietly offering fewer hosts.
-    pub failed: usize,
 }
 
-/// The asset's SSH port: the `ssh` protocol's own, or SSH's usual one
-/// when no protocol named a port.
-fn ssh_port(detail_ssh_port: Option<u16>) -> Option<u16> {
-    detail_ssh_port.or(Some(22)).filter(|port| *port != 0)
+/// What a read tells the dialog as it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// Every asset the account may use, as the tree names them, with the
+    /// requests it took. Told once, as soon as it is read.
+    Tree(Fetched, Vec<Trace>),
+    /// One asset's port and accounts; `Err` when they could not be read.
+    Detail {
+        id: String,
+        detail: Result<AssetRow, FetchError>,
+        requests: Vec<Trace>,
+    },
+    /// The requests made since the last telling: the read is ending, or
+    /// something went wrong, and what it was doing is worth showing.
+    Requests(Vec<Trace>),
 }
 
 /// Reads what a bastion host offers. One per wizard run; the dialog drops
@@ -162,14 +183,14 @@ pub trait JumpServerFetch: Send + Sync + 'static {
         credentials: Credentials,
     ) -> BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>>;
 
-    /// The nodes and assets of the credentials' organization. Progress
-    /// goes to `progress` as it happens; the channel closing never fails
-    /// the fetch.
+    /// The assets of the credentials' organization, told to `progress` as
+    /// they are read: the tree first, then each asset's detail. The
+    /// channel closing never fails the read.
     fn fetch(
         &self,
-        credentials: Credentials,
+        read: Read,
         progress: Sender<Reading>,
-    ) -> BoxFuture<'static, Result<Fetched, FetchError>>;
+    ) -> BoxFuture<'static, Result<(), FetchError>>;
 }
 
 /// The real fetcher: the JumpServer API, with the app's name on it.
@@ -182,100 +203,162 @@ impl JumpServerFetch for ApiFetch {
     ) -> BoxFuture<'static, Result<Vec<OrgChoice>, FetchError>> {
         async move {
             let client = client(&credentials)?;
-            let orgs = match block_on(async { client.orgs().await }) {
-                Ok(orgs) => orgs,
-                // Listing organizations takes an RBAC permission the
-                // account may lack; its own organization (the server's
-                // current one) still serves, and the wizard simply does
-                // not ask.
-                Err(shellrs_jumpserver::Error::PermissionDenied { .. }) => Vec::new(),
-                Err(error) => return Err(super::describe::api_error(error)),
-            };
-            Ok(orgs.iter().map(OrgChoice::from).collect())
+            let orgs = block_on(async {
+                match client.orgs().await {
+                    Ok(orgs) => Ok(orgs),
+                    // Listing organizations takes an RBAC permission the
+                    // account may lack. Its own profile still names the
+                    // ones it may work in, as the web UI's switcher shows
+                    // them: an account is asked which one to read rather
+                    // than left on whatever organization the server picks.
+                    Err(shellrs_jumpserver::Error::PermissionDenied { .. }) => {
+                        client.workbench_orgs().await
+                    }
+                    Err(error) => Err(error),
+                }
+            });
+            match orgs {
+                Ok(orgs) => Ok(orgs.iter().map(OrgChoice::from).collect()),
+                // A server that says nothing of the account's organizations
+                // there either: the session's own serves, as before.
+                Err(shellrs_jumpserver::Error::PermissionDenied { .. })
+                | Err(shellrs_jumpserver::Error::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(super::describe::api_error(error)),
+            }
         }
         .boxed()
     }
 
     fn fetch(
         &self,
-        credentials: Credentials,
+        read: Read,
         progress: Sender<Reading>,
-    ) -> BoxFuture<'static, Result<Fetched, FetchError>> {
+    ) -> BoxFuture<'static, Result<(), FetchError>> {
         async move {
-            let client = client(&credentials)?;
+            let client = client(&read.credentials)?;
             block_on(async move {
                 use futures::StreamExt as _;
-                let _ = progress.try_send(Reading::List);
-                let assets = client.assets().await.map_err(super::describe::api_error)?;
-                let total = assets.len();
-                let _ = progress.try_send(Reading::Details { done: 0, total });
-                // The node tree only names the groups; older servers
-                // rebuild it slowly, so it reads alongside the details and
-                // anything but an answer costs only the suggested group
-                // paths, never the import.
-                let nodes = async {
-                    match tokio::time::timeout(NODES_BUDGET, client.nodes()).await {
-                        Ok(Ok(nodes)) => nodes
-                            .into_iter()
-                            .map(|node| OrgNode {
-                                path: node.path(),
-                                id: node.id,
-                            })
-                            .collect::<Vec<OrgNode>>(),
-                        _ => Vec::new(),
+
+                let mut cursor = 0usize;
+                // The tree the web UI reads, one request. A server without
+                // it (a `404`) has the nodes and the list instead.
+                let tree = match client.tree().await {
+                    Ok(tree) => tree,
+                    Err(shellrs_jumpserver::Error::NotFound) => listed(&client).await?,
+                    Err(error) => {
+                        let (_, requests) = client.traces_since(cursor);
+                        let _ = progress.try_send(Reading::Requests(requests));
+                        return Err(super::describe::api_error(error));
                     }
                 };
-                // The list names no ports and no accounts: each asset's
-                // detail does. A few at a time, and each one that lands
-                // told as it did.
-                let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let details = futures::stream::iter(assets.into_iter().map(|asset| {
+                let fetched = fetched_of(tree);
+                let (_, requests) = client.traces_since(cursor);
+                cursor += requests.len();
+                let _ = progress.try_send(Reading::Tree(fetched.clone(), requests));
+
+                // The assets already imported go last.
+                let defer: HashSet<String> = read.defer.iter().cloned().collect();
+                let mut order: Vec<usize> = (0..fetched.assets.len()).collect();
+                order.sort_by_key(|ix| defer.contains(&fetched.assets[*ix].asset_id));
+
+                let cursor = Mutex::new(cursor);
+                let assets = &fetched.assets;
+                futures::stream::iter(order.into_iter().map(|ix| {
                     let client = &client;
-                    let progress = progress.clone();
-                    let done = done.clone();
+                    let progress = &progress;
+                    let cursor = &cursor;
+                    let stop = &read.stop;
                     async move {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let asset = &assets[ix];
                         let detail = client
-                            .asset_detail(&asset.id)
+                            .asset_detail(&asset.asset_id)
                             .await
+                            .map(|detail| detailed(asset, &detail))
                             .map_err(super::describe::api_error);
-                        let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        let _ = progress.try_send(Reading::Details {
-                            done: finished,
-                            total,
+                        let (_, requests) = client.traces_since(*cursor.lock().unwrap());
+                        *cursor.lock().unwrap() += requests.len();
+                        let _ = progress.try_send(Reading::Detail {
+                            id: asset.asset_id.clone(),
+                            detail,
+                            requests,
                         });
-                        (asset, detail)
                     }
                 }))
                 .buffer_unordered(DETAILS_AT_ONCE)
-                .collect::<Vec<_>>();
-                let (nodes, details) = futures::join!(nodes, details);
-                let mut rows = Vec::new();
-                let mut failed = 0usize;
-                let mut first_error: Option<FetchError> = None;
-                for (asset, detail) in details {
-                    match detail {
-                        Ok(detail) => rows.push(asset_row(&asset, &detail)),
-                        Err(error) => {
-                            failed += 1;
-                            first_error.get_or_insert(error);
-                        }
-                    }
-                }
-                if rows.is_empty() {
-                    // No row at all: say why, rather than open an empty
-                    // preview.
-                    if let Some(error) = first_error {
-                        return Err(error);
-                    }
-                }
-                Ok(Fetched {
-                    nodes,
-                    assets: rows,
-                    failed,
-                })
+                .count()
+                .await;
+                let (_, requests) = client.traces_since(*cursor.lock().unwrap());
+                let _ = progress.try_send(Reading::Requests(requests));
+                Ok(())
             })
         }
         .boxed()
+    }
+}
+
+/// The tree of a server that has no tree endpoint: the nodes and the list,
+/// each paged.
+async fn listed(client: &shellrs_jumpserver::JumpServerClient) -> Result<AssetTree, FetchError> {
+    let nodes = client.nodes().await.map_err(super::describe::api_error)?;
+    let assets = client.assets().await.map_err(super::describe::api_error)?;
+    let nodes = nodes
+        .into_iter()
+        .map(|node| {
+            let path = node.path();
+            shellrs_jumpserver::TreeNode {
+                key: node.id.clone(),
+                id: node.id,
+                path,
+            }
+        })
+        .collect();
+    let assets = assets
+        .into_iter()
+        .map(|asset: Asset| {
+            let parent = asset
+                .nodes
+                .first()
+                .map(|node| node.id().to_string())
+                .unwrap_or_default();
+            shellrs_jumpserver::TreeAsset {
+                id: asset.id,
+                name: asset.name,
+                address: asset.address,
+                parent,
+                platform_type: asset.platform.map(|platform| platform.name),
+            }
+        })
+        .collect();
+    Ok(AssetTree { nodes, assets })
+}
+
+/// The tree as the dialog shows it before any detail is read.
+fn fetched_of(tree: AssetTree) -> Fetched {
+    Fetched {
+        nodes: tree
+            .nodes
+            .iter()
+            .map(|node| OrgNode {
+                id: node.key.clone(),
+                path: node.path.clone(),
+            })
+            .collect(),
+        assets: tree
+            .assets
+            .iter()
+            .map(|asset| AssetRow {
+                asset_id: asset.id.clone(),
+                name: asset.name.clone(),
+                address: asset.address.clone(),
+                ssh_port: None,
+                platform: asset.platform_type.clone(),
+                nodes: vec![asset.parent.clone()],
+                accounts: Vec::new(),
+            })
+            .collect(),
     }
 }
 
@@ -296,10 +379,10 @@ fn client(credentials: &Credentials) -> Result<shellrs_jumpserver::JumpServerCli
     Ok(client)
 }
 
-/// The importable row of one asset: its SSH assets only, with the
-/// accounts the user may enter it by. An asset with no account is still
-/// listed: it can be entered with the bastion's own `@USER`.
-fn asset_row(asset: &Asset, detail: &shellrs_jumpserver::AssetDetail) -> AssetRow {
+/// An asset with what its detail adds: the port its SSH serves, and the
+/// accounts to enter it by. An asset with no account is still entered with
+/// the bastion's own `@USER`.
+fn detailed(asset: &AssetRow, detail: &AssetDetail) -> AssetRow {
     let mut accounts: Vec<AccountRow> = detail
         .accounts
         .iter()
@@ -321,23 +404,19 @@ fn asset_row(asset: &Asset, detail: &shellrs_jumpserver::AssetDetail) -> AssetRo
         });
     }
     AssetRow {
-        asset_id: asset.id.clone(),
-        name: if asset.name.trim().is_empty() {
-            asset.address.clone()
-        } else {
-            asset.name.clone()
-        },
+        asset_id: asset.asset_id.clone(),
+        name: asset.name.clone(),
         address: asset.address.clone(),
-        ssh_port: ssh_port(detail.ssh_port()),
-        platform: asset
+        // An asset that serves no SSH has no port, and is nothing to import
+        // as a terminal host: the wizard leaves it out.
+        ssh_port: detail.ssh_port().filter(|port| *port != 0),
+        platform: detail
             .platform
             .as_ref()
-            .map(|platform| platform.name.clone()),
-        nodes: asset
-            .nodes
-            .iter()
-            .map(|node| node.id().to_string())
-            .collect(),
+            .map(|platform| platform.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or(asset.platform.clone()),
+        nodes: asset.nodes.clone(),
         accounts,
     }
 }
@@ -346,28 +425,37 @@ fn asset_row(asset: &Asset, detail: &shellrs_jumpserver::AssetDetail) -> AssetRo
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_asset_without_accounts_is_entered_with_the_bastions_own() {
-        let asset = Asset {
-            id: "a1".into(),
+    fn asset() -> AssetRow {
+        AssetRow {
+            asset_id: "a1".into(),
             name: String::new(),
             address: "10.0.0.9".into(),
-            platform: None,
+            ssh_port: None,
+            platform: Some("linux".into()),
             nodes: Vec::new(),
-            is_active: true,
-        };
-        let detail = shellrs_jumpserver::AssetDetail {
+            accounts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_asset_without_accounts_is_entered_with_the_bastions_own() {
+        let detail = AssetDetail {
             protocols: Vec::new(),
             accounts: Vec::new(),
+            platform: None,
         };
-        let row = asset_row(&asset, &detail);
+        let row = detailed(&asset(), &detail);
         assert_eq!(row.accounts.len(), 1);
         assert_eq!(row.accounts[0].alias, "@USER");
-        assert_eq!(row.name, "10.0.0.9", "an unnamed asset is its address");
+        assert_eq!(row.name, "", "the tree's name is kept as it is");
         assert_eq!(
-            row.ssh_port,
-            Some(22),
-            "no protocol named: SSH's usual port"
+            row.ssh_port, None,
+            "no SSH protocol: nothing to import as a host"
+        );
+        assert_eq!(
+            row.platform.as_deref(),
+            Some("linux"),
+            "the tree's platform"
         );
     }
 
@@ -375,15 +463,7 @@ mod tests {
     fn an_account_keeps_the_name_a_connection_token_takes() {
         // JumpServer 3 aliases an account by its username, 5 by its id:
         // the row keeps both, and the alias is what a token names.
-        let asset = Asset {
-            id: "a1".into(),
-            name: "web-01".into(),
-            address: "10.0.0.9".into(),
-            platform: None,
-            nodes: Vec::new(),
-            is_active: true,
-        };
-        let detail = shellrs_jumpserver::AssetDetail {
+        let detail = AssetDetail {
             protocols: Vec::new(),
             accounts: vec![shellrs_jumpserver::Account {
                 id: "acc-1".into(),
@@ -392,10 +472,43 @@ mod tests {
                 alias: "root".into(),
                 secret_type: None,
             }],
+            platform: Some(shellrs_jumpserver::Platform {
+                name: "CentOS 7.9".into(),
+            }),
         };
-        let row = asset_row(&asset, &detail);
+        let row = detailed(&asset(), &detail);
         assert_eq!(row.accounts[0].id, "acc-1");
         assert_eq!(row.accounts[0].alias, "root");
         assert_eq!(row.accounts[0].username, "root");
+        assert_eq!(
+            row.platform.as_deref(),
+            Some("CentOS 7.9"),
+            "the detail's platform wins"
+        );
+    }
+
+    #[test]
+    fn the_tree_becomes_the_rows_before_any_detail() {
+        let tree = AssetTree {
+            nodes: vec![shellrs_jumpserver::TreeNode {
+                key: "1:0".into(),
+                id: "n1".into(),
+                path: "生产".into(),
+            }],
+            assets: vec![shellrs_jumpserver::TreeAsset {
+                id: "a1".into(),
+                name: "web-01".into(),
+                address: "10.0.0.9".into(),
+                parent: "1:0".into(),
+                platform_type: Some("linux".into()),
+            }],
+        };
+        let fetched = fetched_of(tree);
+        assert_eq!(fetched.nodes[0].id, "1:0");
+        let row = &fetched.assets[0];
+        assert_eq!(row.asset_id, "a1");
+        assert_eq!(row.nodes, ["1:0"], "the node's key, as the nodes are keyed");
+        assert!(row.accounts.is_empty());
+        assert_eq!(row.ssh_port, None);
     }
 }

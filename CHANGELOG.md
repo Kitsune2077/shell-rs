@@ -4,6 +4,18 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.23-beta.4]
+
+### Fixed
+
+- Import from JumpServer no longer stays on a loading page: the asset tree is read in one request — the same one the web UI's My assets page makes — and the table appears at once, each asset's accounts filling in under it, and what has arrived can be imported while the rest is still being read. Accounts remain one request per asset on the bastion, but they no longer hold the whole list back.
+- An organization with no assets now says so and offers the organization step again, instead of leaving the loading spinner turning for good. That is what a wrong organization looked like: an account in several organizations whose role may not list them. The wizard now asks from the account's own profile ("workbench") organizations.
+- A JumpServer 3 whose asset list carries a stale `count` no longer stops after the first page and loses the rest.
+
+### Added
+
+- The JumpServer wizard says what the read is doing: `Reading accounts 12 / 534 · 20 s elapsed` above the table, and **Requests** below it with the last requests' status and time, which can be copied. An asset whose accounts could not be read is marked "Could not be read" and not imported; assets with no SSH protocol are counted too.
+
 ## [0.1.23-beta.3]
 
 ### Fixed

@@ -20,15 +20,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::Sha256;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 pub use error::Error;
 pub use model::{
-    Account, Asset, AssetDetail, ConnectionToken, Node, NodeRef, Org, Platform, Protocol,
-    ProtocolKind,
+    Account, Asset, AssetDetail, AssetTree, ConnectionToken, Node, NodeRef, Org, Platform, Profile,
+    Protocol, ProtocolKind, TreeAsset, TreeItem, TreeNode,
 };
 
 /// How many items one page asks for. Servers cap it (`MAX_PAGE_SIZE`,
@@ -39,6 +40,44 @@ const PAGE_LIMIT: u64 = 200;
 /// How many pages one list may take before the client gives up: a guard
 /// against a pager that never ends, not a limit anyone should reach.
 const MAX_PAGES: usize = 10_000;
+
+/// The tree the web UI reads: every node, and under them every asset the
+/// account may use, in one flat list.
+const TREE_PATH: &str = "/api/v1/perms/users/self/nodes/all-with-assets/tree/";
+
+/// How many requests a client keeps in its trace: what a read was doing
+/// lately, not its whole history.
+const TRACE_LIMIT: usize = 200;
+
+/// One request as it went: what a read was doing when it took long or
+/// failed. The client keeps the last few, for the app to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trace {
+    pub method: &'static str,
+    /// The path and query as they were asked for, without the server's own
+    /// address and any path a reverse proxy puts in front of the API.
+    pub target: String,
+    /// The status that came back; 0 when none did.
+    pub status: u16,
+    pub elapsed: Duration,
+}
+
+/// The requests a client made lately, counted from its first.
+#[derive(Default)]
+struct TraceLog {
+    total: usize,
+    latest: VecDeque<Trace>,
+}
+
+impl TraceLog {
+    fn push(&mut self, trace: Trace) {
+        self.total += 1;
+        self.latest.push_back(trace);
+        while self.latest.len() > TRACE_LIMIT {
+            self.latest.pop_front();
+        }
+    }
+}
 
 /// How a client authenticates. Secrets are zeroized on drop and never
 /// shown by `Debug`.
@@ -85,6 +124,8 @@ pub struct JumpServerClient {
     /// The cached Bearer token of [`Auth::Password`], until the server
     /// calls it stale.
     bearer: Mutex<Option<Zeroizing<String>>>,
+    /// The requests made so far, the last few kept.
+    trace: Mutex<TraceLog>,
 }
 
 impl JumpServerClient {
@@ -115,12 +156,28 @@ impl JumpServerClient {
             },
             org: None,
             bearer: Mutex::new(None),
+            trace: Mutex::new(TraceLog::default()),
         })
     }
 
     /// How this client authenticates.
     pub fn auth(&self) -> &Auth {
         &self.auth
+    }
+
+    /// The requests made since the `seen`-th, oldest first, and how many
+    /// were made in all: pass that count back to read only what is new.
+    /// The last [`TRACE_LIMIT`] are kept, so an old one may be gone.
+    pub fn traces_since(&self, seen: usize) -> (usize, Vec<Trace>) {
+        let trace = self.trace.lock().unwrap();
+        let skipped = trace.total.saturating_sub(trace.latest.len());
+        let fresh = trace
+            .latest
+            .iter()
+            .skip(seen.saturating_sub(skipped))
+            .cloned()
+            .collect();
+        (trace.total, fresh)
     }
 
     /// Authenticate as `auth`, forgetting the token of a previous one.
@@ -155,9 +212,69 @@ impl JumpServerClient {
     /// The organizations the account belongs to, as the org step offers
     /// them: the builtin `SYSTEM` one is left out, since it holds service
     /// accounts; the builtin `Default` one stays, since it holds people's.
+    /// A role without the permission to list organizations gets
+    /// [`Error::PermissionDenied`]; [`Self::workbench_orgs`] answers then.
     pub async fn orgs(&self) -> Result<Vec<Org>, Error> {
         let orgs: Vec<Org> = self.paged("/api/v1/orgs/orgs/", &[]).await?;
-        Ok(orgs.into_iter().filter(|org| !org.is_system()).collect())
+        Ok(orgs.into_iter().filter(Org::is_offered).collect())
+    }
+
+    /// The organizations the account may work in, as its own profile names
+    /// them: what the web UI's organization switcher offers. An account
+    /// whose role may not list organizations has them here all the same.
+    /// Servers that say nothing of them in a profile answer none.
+    pub async fn workbench_orgs(&self) -> Result<Vec<Org>, Error> {
+        let profile: Profile = self
+            .checked(Method::Get, "/api/v1/users/profile/", &[], None)
+            .await?
+            .json()
+            .await
+            .map_err(|error| Error::BadResponse {
+                message: error.to_string(),
+            })?;
+        Ok(profile
+            .workbench_orgs
+            .into_iter()
+            .filter(Org::is_offered)
+            .collect())
+    }
+
+    /// Everything the account may use in the organization, as one read of
+    /// the tree the web UI shows: its nodes, for the groups, and under
+    /// them the assets. The tree names no ports and no accounts: read
+    /// those from [`Self::asset_detail`], an asset at a time.
+    ///
+    /// A server pages a big tree: a response carries the offset the next
+    /// starts at in `X-JMS-TREE-OFFSET`, counted in assets, and the read
+    /// follows it until a page comes back empty. That costs one request
+    /// more than the tree takes, which is nothing next to a list read.
+    pub async fn tree(&self) -> Result<AssetTree, Error> {
+        let mut items = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let query = [("offset".to_string(), offset.to_string())];
+            let response = self.checked(Method::Get, TREE_PATH, &query, None).await?;
+            let next = response
+                .headers()
+                .get("X-JMS-TREE-OFFSET")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let page: Vec<Value> = response.json().await.map_err(|error| Error::BadResponse {
+                message: error.to_string(),
+            })?;
+            // An item this build does not know is passed over, not fatal:
+            // the tree is the web UI's, and a newer server may put more in
+            // it.
+            items.extend(
+                page.into_iter()
+                    .filter_map(|value| serde_json::from_value::<TreeItem>(value).ok()),
+            );
+            match next {
+                Some(next) if next > offset => offset = next,
+                _ => break,
+            }
+        }
+        Ok(AssetTree::of(&items))
     }
 
     /// The asset-tree nodes this user sees in the organization.
@@ -306,29 +423,29 @@ impl JumpServerClient {
                     })?
                 }
             };
-            let page = value.get("results").map(Value::to_string);
-            if !items.is_empty() && page.is_some() && page == previous {
+            let page = Some(value.to_string());
+            if !items.is_empty() && page == previous {
                 return Err(Error::BadResponse {
                     message: "the server answered with the same page twice".into(),
                 });
             }
             previous = page;
-            let count = value.get("count").and_then(Value::as_u64);
             let returned = items.len() as u64;
             all.extend(items);
-            if returned == 0 {
+            // What ends a list is the page itself: a full page is followed,
+            // and so is one a `next` link names. `count` ends nothing: a
+            // JumpServer 3 keeps it in a cache and it can be stale — a list
+            // of 200 has been seen to say `1`, with no `next`, while 200
+            // more were waiting.
+            let full = returned == PAGE_LIMIT;
+            let linked = value
+                .get("next")
+                .and_then(Value::as_str)
+                .is_some_and(|next| !next.is_empty());
+            if returned == 0 || (!full && !linked) {
                 break;
             }
             offset += returned;
-            if let Some(count) = count
-                && offset >= count
-            {
-                break;
-            }
-            match value.get("next") {
-                Some(next) if !next.is_null() => {}
-                _ => break,
-            }
         }
         Ok(all)
     }
@@ -344,6 +461,7 @@ impl JumpServerClient {
         refreshable: bool,
     ) -> Result<reqwest::Response, Error> {
         let url = self.url(path, query)?;
+        let start = Instant::now();
         let mut request = match method {
             Method::Get => self.http.get(url.clone()),
             Method::Post => self.http.post(url.clone()),
@@ -382,7 +500,9 @@ impl JumpServerClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await?;
+        let sent = request.send().await;
+        self.traced(method, &url, start, &sent);
+        let response = sent?;
         if refreshable
             && response.status().as_u16() == 401
             && matches!(self.auth, Auth::Password { .. })
@@ -391,6 +511,34 @@ impl JumpServerClient {
             return Box::pin(self.request(method, path, query, body, false)).await;
         }
         Ok(response)
+    }
+
+    /// Keep how a request went: the app shows the last few when a read is
+    /// slow or fails, since nothing else says what it was doing.
+    fn traced(
+        &self,
+        method: Method,
+        url: &reqwest::Url,
+        start: Instant,
+        sent: &Result<reqwest::Response, reqwest::Error>,
+    ) {
+        let mut target = url.path().to_string();
+        if let Some(query) = url.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        self.trace.lock().unwrap().push(Trace {
+            method: match method {
+                Method::Get => "GET",
+                Method::Post => "POST",
+            },
+            target,
+            status: sent
+                .as_ref()
+                .ok()
+                .map_or(0, |response| response.status().as_u16()),
+            elapsed: start.elapsed(),
+        });
     }
 
     /// One request with no authentication headers of its own: what the
@@ -403,9 +551,10 @@ impl JumpServerClient {
         body: Option<&Value>,
     ) -> Result<reqwest::Response, Error> {
         let url = self.url(path, &[])?;
+        let start = Instant::now();
         let mut request = match method {
-            Method::Get => self.http.get(url),
-            Method::Post => self.http.post(url),
+            Method::Get => self.http.get(url.clone()),
+            Method::Post => self.http.post(url.clone()),
         };
         request = request.header(reqwest::header::ACCEPT, "application/json");
         if let Some(org) = &self.org {
@@ -414,7 +563,9 @@ impl JumpServerClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        request.send().await.map_err(Error::from)
+        let sent = request.send().await;
+        self.traced(method, &url, start, &sent);
+        sent.map_err(Error::from)
     }
 
     /// The URL of `path` under this server, with `query` appended.

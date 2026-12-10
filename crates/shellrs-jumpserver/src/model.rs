@@ -20,6 +20,10 @@ pub struct Org {
     /// it is put in another. Whatever `internal` says, it is a real one.
     #[serde(default)]
     pub is_default: bool,
+    /// The root that stands for every organization at once, as a profile
+    /// names it: no assets live in it directly.
+    #[serde(default)]
+    pub is_root: bool,
 }
 
 impl Org {
@@ -29,6 +33,192 @@ impl Org {
     /// flags rather than one.
     pub fn is_system(&self) -> bool {
         self.internal && !self.is_default
+    }
+
+    /// Whether the import offers this organization: everything but the
+    /// builtin `SYSTEM` one and the root.
+    pub fn is_offered(&self) -> bool {
+        !self.is_system() && !self.is_root
+    }
+}
+
+/// What the account's own profile says of it. Only what the import reads
+/// is kept: the organizations the account may work in, which the web UI's
+/// organization switcher offers. An account whose role may not list
+/// organizations still has them here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub workbench_orgs: Vec<Org>,
+}
+
+/// One item of the tree the web UI reads: every node of the asset tree,
+/// and under them every asset the account may use, in one flat list. A
+/// node is a parent; an asset is a leaf whose `pId` is its node's key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TreeItem {
+    /// A node's key (`1:2:3`, or `favorite`), or an asset's id.
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "pId")]
+    pub parent: String,
+    #[serde(default)]
+    pub is_parent: bool,
+    #[serde(default)]
+    pub meta: Option<TreeMeta>,
+}
+
+/// What a tree item is: a node of the asset tree, or an asset.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TreeMeta {
+    Node {
+        #[serde(default)]
+        data: TreeNodeData,
+    },
+    Asset {
+        #[serde(default)]
+        data: TreeAssetData,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TreeNodeData {
+    /// The node's id at the bastion, a UUID; the item's own `id` is its key.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    /// The node's own name, as the tree shows it (`华东`).
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TreeAssetData {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub address: String,
+    /// The platform's type (`linux`, `windows`), for the mark in the tree.
+    #[serde(default)]
+    pub platform_type: String,
+    /// Whether the asset serves SFTP on the bastion.
+    #[serde(default)]
+    pub sftp: bool,
+}
+
+/// A node of the asset tree, with the group path it stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeNode {
+    pub key: String,
+    /// Its id at the bastion, a UUID; empty for a special node such as the
+    /// favorites.
+    pub id: String,
+    /// `生产/华东`: the names from under the organization's own node down
+    /// to this one. Empty for a node that is no group (the organization's
+    /// own, the favorites).
+    pub path: String,
+}
+
+/// An asset as the tree names it: where it sits and how to reach it. Its
+/// port and accounts are not here; [`super::AssetDetail`] has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeAsset {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    /// The key of the node it sits in.
+    pub parent: String,
+    /// The platform's type at the bastion (`linux`, `windows`).
+    pub platform_type: Option<String>,
+}
+
+/// Everything the account may use in an organization, as one read of the
+/// tree gives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssetTree {
+    pub nodes: Vec<TreeNode>,
+    pub assets: Vec<TreeAsset>,
+}
+
+impl AssetTree {
+    /// The tree of the items one response holds. An asset that sits in two
+    /// nodes comes twice, once under each: it is kept once, under the first.
+    pub fn of(items: &[TreeItem]) -> Self {
+        use std::collections::{HashMap, HashSet};
+
+        /// How far up a path may go: a tree is a few levels deep, and a
+        /// node whose parent is itself must not be walked for good.
+        const DEPTH: usize = 64;
+        let parents: HashMap<&str, (&str, &str)> = items
+            .iter()
+            .filter_map(|item| match &item.meta {
+                Some(TreeMeta::Node { data }) => Some((
+                    data.key.as_str(),
+                    (item.parent.as_str(), data.value.as_str()),
+                )),
+                _ => None,
+            })
+            .collect();
+        // The names from a node up to the top: the last one is the
+        // organization's own node or a special one, and neither is a group.
+        let path_of = |key: &str| -> String {
+            let mut names = Vec::new();
+            let mut current = key;
+            while let Some(&(parent, value)) = parents.get(current) {
+                if names.len() >= DEPTH || parent.is_empty() {
+                    break;
+                }
+                names.push(value);
+                current = parent;
+            }
+            names.reverse();
+            names
+                .iter()
+                .filter(|name| !name.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let nodes = items
+            .iter()
+            .filter_map(|item| match &item.meta {
+                Some(TreeMeta::Node { data }) => Some(TreeNode {
+                    key: data.key.clone(),
+                    id: data.id.clone(),
+                    path: path_of(data.key.as_str()),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        let assets = items
+            .iter()
+            .filter_map(|item| match &item.meta {
+                Some(TreeMeta::Asset { data }) => Some((item, data)),
+                _ => None,
+            })
+            .filter(|(item, _)| seen.insert(item.id.as_str()))
+            .map(|(item, data)| {
+                let name = match item.name.trim().is_empty() {
+                    true => data.name.trim(),
+                    false => item.name.trim(),
+                };
+                TreeAsset {
+                    id: item.id.clone(),
+                    name: match name.is_empty() {
+                        true => data.address.clone(),
+                        false => name.to_string(),
+                    },
+                    address: data.address.clone(),
+                    parent: item.parent.clone(),
+                    platform_type: Some(data.platform_type.clone()).filter(|kind| !kind.is_empty()),
+                }
+            })
+            .collect();
+        Self { nodes, assets }
     }
 }
 
@@ -165,6 +355,10 @@ pub struct AssetDetail {
     /// `permed_accounts` on current servers, `accounts` as the fallback.
     #[serde(default, rename = "permed_accounts", alias = "accounts")]
     pub accounts: Vec<Account>,
+    /// The asset's platform, by name: the surest spelling of it for the
+    /// mark in the host tree.
+    #[serde(default)]
+    pub platform: Option<Platform>,
 }
 
 impl AssetDetail {
