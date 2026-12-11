@@ -62,9 +62,18 @@ const ROW_HEIGHT: f32 = 2.75;
 /// lately, not its whole history.
 const REQUESTS_KEPT: usize = 12;
 
+/// How many organizations are read at once. Each occupies a background
+/// worker for its bastion, so a whole list of organizations does not take
+/// the executor for itself.
+const ORGS_AT_ONCE: usize = 3;
+
 /// One asset of the tree, and what has been read of it.
 struct Entry {
     asset: AssetRow,
+    /// The organization the asset was read in, `None` for the session's
+    /// own. Every host of the entry is entered through this organization's
+    /// source.
+    org: Option<OrgChoice>,
     /// The group path the tree put it under.
     group: String,
     /// The checkbox while its accounts are not read yet: whether the asset
@@ -154,19 +163,36 @@ pub struct JumpServerDialog {
     password_auth: bool,
     user: Entity<InputState>,
     secret: Entity<InputState>,
+    /// The organizations the account belongs to, as the org step offers
+    /// them, and which are ticked to be read. Empty when the bastion named
+    /// none: the session's own organization is read.
     orgs: Vec<OrgChoice>,
-    org: Entity<SelectState<Vec<SharedString>>>,
-    /// Every asset the tree named, in the order the table shows them; a
+    org_selected: Vec<bool>,
+    /// Whether the read under way covers more than one organization: group
+    /// paths then start with the organization's name, so two organizations
+    /// that spell a group alike stay apart.
+    multi_org: bool,
+    /// Every asset the trees named, in the order the table shows them; a
     /// row is one account of one of them.
     entries: Vec<Entry>,
     /// What each row of the table is, from `entries`.
     rows: Vec<Place>,
     /// The assets and accounts this source has hosts of already, as the
-    /// read began.
-    saved: HashSet<(String, String)>,
+    /// read began, by organization.
+    saved: HashSet<(Option<String>, String, String)>,
     /// Assets whose detail named no SSH protocol (a database, an RDP
     /// host): not listed, and counted at the end.
     unusable: usize,
+    /// Assets the bastion has disabled: they cannot be entered, so they
+    /// are not listed either, and counted at the end.
+    disabled: usize,
+    /// Why an organization could not be read at all, in the words of the
+    /// interface: shown above the table, or under the form when not one
+    /// organization was read.
+    org_errors: Vec<SharedString>,
+    /// How many organizations' trees were read: the form comes back only
+    /// when not a single one was.
+    orgs_read: usize,
     /// The requests the read made lately, the last few, and whether the
     /// table says them: what a slow or failed read was doing.
     requests: VecDeque<Trace>,
@@ -198,7 +224,6 @@ impl JumpServerDialog {
             .collect();
         let source = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx));
         let auth = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx));
-        let org = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx));
         // The 源 picked: its fields fill the form. The 认证方式 changed:
         // the fields under it follow.
         let source_choice = cx.subscribe_in(
@@ -247,11 +272,15 @@ impl JumpServerDialog {
             user: cx.new(|cx| InputState::new(window, cx)),
             secret: cx.new(|cx| InputState::new(window, cx)),
             orgs: Vec::new(),
-            org,
+            org_selected: Vec::new(),
+            multi_org: false,
             entries: Vec::new(),
             rows: Vec::new(),
             saved: HashSet::new(),
             unusable: 0,
+            disabled: 0,
+            org_errors: Vec::new(),
+            orgs_read: 0,
             requests: VecDeque::new(),
             show_requests: false,
             scroll: UniformListScrollHandle::new(),
@@ -351,14 +380,34 @@ impl JumpServerDialog {
         }
     }
 
-    /// The chosen organization, as the org step left it.
-    fn chosen_org(&self, cx: &App) -> Option<OrgChoice> {
-        let ix = self.org.read(cx).selected_index(cx).map(|ix| ix.row)?;
-        self.orgs.get(ix).cloned()
+    /// The organizations ticked at the org step, in the order the bastion
+    /// named them. Empty `orgs` (the bastion named none) reads the
+    /// session's own: one `None`.
+    fn selected_orgs(&self) -> Vec<Option<OrgChoice>> {
+        if self.orgs.is_empty() {
+            return vec![None];
+        }
+        self.orgs
+            .iter()
+            .zip(&self.org_selected)
+            .filter(|(_, selected)| **selected)
+            .map(|(org, _)| Some(org.clone()))
+            .collect()
+    }
+
+    /// The organization of the account that a saved source is for, when
+    /// one is picked: the org step starts on it, since that is the one the
+    /// user last cared about.
+    fn chosen_source_org(&self, cx: &App) -> Option<String> {
+        let server = self
+            .chosen
+            .and_then(|id| self.store.read(cx).jumpserver_server(id))?;
+        server.org.as_ref().map(|org| org.to_string())
     }
 
     /// Connect: verify the credentials and list the organizations. One
-    /// organization goes straight to reading it; several ask which.
+    /// organization goes straight to reading it; several ask which, and
+    /// any number of them may be ticked.
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.form_snapshot(cx);
         self.error = None;
@@ -387,49 +436,73 @@ impl JumpServerDialog {
     fn got_orgs(
         &mut self,
         orgs: Result<Vec<OrgChoice>, FetchError>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.working = None;
         match orgs {
             Err(error) => self.error = Some(error.message()),
             Ok(orgs) => {
-                self.orgs = orgs.clone();
-                if orgs.is_empty() {
+                self.orgs = orgs;
+                // The org step starts on the picked source's organization,
+                // or on the first: a second one is one click away.
+                let remembered = self.chosen_source_org(cx);
+                self.org_selected = self
+                    .orgs
+                    .iter()
+                    .map(|org| Some(&org.id) == remembered.as_ref())
+                    .collect();
+                if !self.org_selected.iter().any(|selected| *selected)
+                    && let Some(first) = self.org_selected.first_mut()
+                {
+                    *first = true;
+                }
+                if self.orgs.is_empty() {
                     // The bastion named no organization this account can
                     // see: the session's own serves, read on.
                     self.read_assets(cx);
+                } else if self.orgs.len() == 1 {
+                    // One serves: asking is pointless, and naming it makes
+                    // the requests land in it rather than in whatever
+                    // organization the session defaults to.
+                    self.read_assets(cx);
                 } else {
-                    let labels: Vec<SharedString> = orgs
-                        .iter()
-                        .map(|org| SharedString::from(org.name.clone()))
-                        .collect();
-                    self.org.update(cx, |select, cx| {
-                        select.set_items(labels, window, cx);
-                        select.set_selected_index(Some(IndexPath::new(0)), window, cx);
-                    });
-                    if orgs.len() == 1 {
-                        // One serves: asking is pointless, and naming it
-                        // makes the requests land in it rather than in
-                        // whatever organization the session defaults to.
-                        self.read_assets(cx);
-                    } else {
-                        self.step = Step::Orgs;
-                    }
+                    self.step = Step::Orgs;
                 }
             }
         }
         cx.notify();
     }
 
-    /// Read the assets of the chosen organization. The tree comes first
+    /// Read the assets of the ticked organizations. Each tree comes first
     /// and is shown at once; each asset's accounts follow, one row each,
-    /// and what has come can be imported while the rest is being read.
+    /// and what has come can be imported while the rest is being read. The
+    /// organizations are read a few at a time, each on a worker of its own.
     fn read_assets(&mut self, cx: &mut Context<Self>) {
+        let orgs = self.selected_orgs();
+        if orgs.is_empty() {
+            self.error = Some(t!("jumpserver.org.none"));
+            self.step = Step::Orgs;
+            cx.notify();
+            return;
+        }
         let snapshot = self.form_snapshot(cx);
-        let org = self.chosen_org(cx).map(|org| org.id);
-        self.saved = self.saved_accounts(cx);
-        let deferred: Vec<String> = self.saved.iter().map(|(asset, _)| asset.clone()).collect();
+        self.multi_org = orgs.len() > 1;
+        // What each organization's source has hosts of already: computed
+        // now, from the sources as they stand before this import.
+        self.saved.clear();
+        let mut deferred: HashMap<Option<String>, Vec<String>> = HashMap::new();
+        for org in &orgs {
+            let org_id = org.as_ref().map(|org| org.id.clone());
+            let saved = self.saved_accounts(org.as_ref(), cx);
+            let assets: HashSet<String> = saved.iter().map(|(asset, _)| asset.clone()).collect();
+            deferred.insert(org_id.clone(), assets.into_iter().collect());
+            self.saved.extend(
+                saved
+                    .into_iter()
+                    .map(|(asset, account)| (org_id.clone(), asset, account)),
+            );
+        }
         self.step = Step::Preview;
         self.working = Some(Working::Assets);
         self.started = Some(Instant::now());
@@ -437,44 +510,62 @@ impl JumpServerDialog {
         self.entries.clear();
         self.rows.clear();
         self.unusable = 0;
+        self.disabled = 0;
+        self.org_errors.clear();
+        self.orgs_read = 0;
         self.requests.clear();
         self.stop = Arc::new(AtomicBool::new(false));
         let fetcher = self.fetcher.clone();
         let stop = self.stop.clone();
+        let permits = Arc::new(tokio::sync::Semaphore::new(ORGS_AT_ONCE));
         let (progress, lines) = async_channel::unbounded::<Reading>();
-        // Each thing the fetch tells lands in the dialog as it lands; the
-        // channel closes when the fetch ends.
+        // Each thing a fetch tells lands in the dialog as it lands; the
+        // channel closes when the last fetch ends, and the read is over.
         self._reads.push(cx.spawn(async move |this, cx| {
             while let Ok(reading) = lines.recv().await {
                 this.update(cx, |this, cx| this.got(reading, cx)).ok();
             }
+            this.update(cx, |this, cx| this.finished(cx)).ok();
         }));
-        self._reads.push(cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn(async move {
-                    let mut credentials = resolve_credentials(snapshot)?;
-                    credentials.org = org;
-                    let read = Read {
-                        credentials,
-                        defer: deferred,
-                        stop,
-                    };
-                    Ok::<_, SharedString>(fetcher.fetch(read, progress).await)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                let result = match outcome {
-                    Ok(result) => result,
+        for org in orgs {
+            let snapshot = snapshot.clone();
+            let fetcher = fetcher.clone();
+            let stop = stop.clone();
+            let progress = progress.clone();
+            let permits = permits.clone();
+            let org_id = org.as_ref().map(|org| org.id.clone());
+            let deferred = deferred.get(&org_id).cloned().unwrap_or_default();
+            self._reads.push(cx.spawn(async move |_this, cx| {
+                // A few organizations are read at once: each blocks a
+                // background worker on its bastion, and a whole list of
+                // them must not take the executor for itself.
+                let permit = permits.acquire_owned().await.ok();
+                let sender = progress.clone();
+                let fetch_org = org_id.clone();
+                let outcome = cx
+                    .background_spawn(async move {
+                        let mut credentials = resolve_credentials(snapshot)?;
+                        credentials.org = fetch_org;
+                        let read = Read {
+                            credentials,
+                            defer: deferred,
+                            stop,
+                        };
+                        Ok::<_, SharedString>(fetcher.fetch(read, sender).await)
+                    })
+                    .await;
+                drop(permit);
+                if let Err(message) = outcome {
                     // The form's own reason, when it was the form that
-                    // stopped the read (no secret, no address).
-                    Err(message) => Err(FetchError::Unreachable {
+                    // stopped the read (no secret, no address), or the
+                    // read's: the organization's row is not read.
+                    let error = FetchError::Unreachable {
                         message: message.to_string(),
-                    }),
-                };
-                this.finished(result, cx)
-            })
-            .ok();
-        }));
+                    };
+                    let _ = progress.send(Reading::Failed { org: org_id, error }).await;
+                }
+            }));
+        }
         // The elapsed time in the status line moves while the read is on.
         self._reads.push(cx.spawn(async move |this, cx| {
             loop {
@@ -498,15 +589,21 @@ impl JumpServerDialog {
         cx.notify();
     }
 
-    /// The assets and accounts this source has hosts of already, as
-    /// `(asset, account)` with the account by its alias and by its id: a
-    /// host imported before the alias was known keeps the id.
-    fn saved_accounts(&self, cx: &App) -> HashSet<(String, String)> {
-        let Some(server) = self.server_for_rows(cx) else {
+    /// The assets and accounts one organization's source has hosts of
+    /// already, as `(asset, account)` with the account by its alias and by
+    /// its id: a host imported before the alias was known keeps the id.
+    fn saved_accounts(&self, org: Option<&OrgChoice>, cx: &App) -> HashSet<(String, String)> {
+        let store = self.store.read(cx);
+        let draft = source_draft(self.url.read(cx).value().trim(), org);
+        let Some(server) = store
+            .jumpserver_servers()
+            .iter()
+            .find(|server| server.draft().is_same(&draft))
+            .map(|server| server.id)
+        else {
             return HashSet::new();
         };
-        self.store
-            .read(cx)
+        store
             .hosts()
             .iter()
             .filter_map(|host| match &host.route {
@@ -521,75 +618,137 @@ impl JumpServerDialog {
     /// One thing the read told.
     fn got(&mut self, reading: Reading, cx: &mut Context<Self>) {
         match reading {
-            Reading::Tree(fetched, requests) => self.got_tree(fetched, requests),
+            Reading::Tree {
+                org,
+                fetched,
+                requests,
+            } => self.got_tree(org.as_deref(), fetched, requests),
             Reading::Detail {
+                org,
                 id,
                 detail,
                 requests,
-            } => self.got_detail(&id, detail, requests),
+            } => self.got_detail(org.as_deref(), &id, detail, requests),
             Reading::Requests(requests) => self.keep(requests),
+            Reading::Failed { org, error } => self.org_failed(org.as_deref(), error),
         }
         cx.notify();
     }
 
-    /// The tree: every asset, shown at once, each waiting for its accounts.
-    fn got_tree(&mut self, fetched: Fetched, requests: Vec<Trace>) {
+    /// One organization could not be read at all: said with its name, so a
+    /// multi-organization read says which one.
+    fn org_failed(&mut self, org: Option<&str>, error: FetchError) {
+        let message = match self.org_choice(org) {
+            Some(org) => t!(
+                "jumpserver.org.failed",
+                name = org.name.as_str(),
+                reason = error.message()
+            ),
+            None => error.message(),
+        };
+        if !self.org_errors.contains(&message) {
+            self.org_errors.push(message);
+        }
+    }
+
+    /// The organization with this id, as the org step named it.
+    fn org_choice(&self, org: Option<&str>) -> Option<&OrgChoice> {
+        let org = org?;
+        self.orgs.iter().find(|choice| choice.id == org)
+    }
+
+    /// One organization's tree: every asset, shown at once, each waiting
+    /// for its accounts. With more than one organization read, the group
+    /// path starts with the organization's name, so two organizations that
+    /// spell a group alike stay apart.
+    fn got_tree(&mut self, org: Option<&str>, fetched: Fetched, requests: Vec<Trace>) {
         self.keep(requests);
+        self.orgs_read += 1;
+        let org = self.org_choice(org).cloned();
+        let prefix = match (&org, self.multi_org) {
+            (Some(org), true) => Some(org.name.clone()),
+            _ => None,
+        };
         let groups: HashMap<String, String> = fetched
             .nodes
             .iter()
             .map(|node| (node.id.clone(), node.path.clone()))
             .collect();
-        let mut entries: Vec<Entry> = fetched
+        let entries: Vec<Entry> = fetched
             .assets
             .into_iter()
-            .map(|asset| {
-                let group = asset
+            .filter_map(|asset| {
+                // A newer server may say in the tree what only the detail
+                // says on 3.10 and 5: a disabled asset is nothing to list.
+                if !asset.is_active {
+                    self.disabled += 1;
+                    return None;
+                }
+                let path = asset
                     .nodes
                     .first()
                     .and_then(|node| groups.get(node))
                     .cloned()
                     .unwrap_or_default();
-                Entry {
+                let group = match prefix {
+                    Some(ref org) if path.is_empty() => org.clone(),
+                    Some(ref org) => format!("{org}/{path}"),
+                    None => path,
+                };
+                Some(Entry {
                     asset,
+                    org: org.clone(),
                     group,
                     want: true,
                     read: Detail::Pending,
                     lines: Vec::new(),
-                }
+                })
             })
             .collect();
-        // In group order, then by name, set once: the rows keep their
-        // places as the accounts come in under them.
-        entries.sort_by(|left, right| {
+        // Every organization's tree adds to the one table, in group order,
+        // then by name: the rows keep their order as the accounts come in
+        // under them.
+        self.entries.extend(entries);
+        self.entries.sort_by(|left, right| {
             (&left.group, &left.asset.name, &left.asset.asset_id).cmp(&(
                 &right.group,
                 &right.asset.name,
                 &right.asset.asset_id,
             ))
         });
-        self.entries = entries;
         self.index_rows();
     }
 
     /// One asset's accounts: its row becomes one row for each of them. An
-    /// asset that serves no SSH protocol is nothing to import, and is not
-    /// listed.
-    fn got_detail(&mut self, id: &str, detail: Result<AssetRow, FetchError>, requests: Vec<Trace>) {
+    /// asset the bastion has disabled, or one that serves no SSH protocol,
+    /// is nothing to import, and is not listed.
+    fn got_detail(
+        &mut self,
+        org: Option<&str>,
+        id: &str,
+        detail: Result<AssetRow, FetchError>,
+        requests: Vec<Trace>,
+    ) {
         self.keep(requests);
-        let Some(ix) = self
-            .entries
-            .iter()
-            .position(|entry| entry.asset.asset_id == id)
-        else {
+        let Some(ix) = self.entries.iter().position(|entry| {
+            entry.asset.asset_id == id && entry.org.as_ref().map(|org| org.id.as_str()) == org
+        }) else {
             return;
         };
-        let (want, group) = {
+        let (want, group, org_id) = {
             let entry = &self.entries[ix];
-            (entry.want, entry.group.clone())
+            (
+                entry.want,
+                entry.group.clone(),
+                entry.org.as_ref().map(|org| org.id.clone()),
+            )
         };
         match detail {
             Err(_) => self.entries[ix].read = Detail::Failed,
+            Ok(asset) if !asset.is_active => {
+                self.entries.remove(ix);
+                self.disabled += 1;
+            }
             Ok(asset) if asset.ssh_port.is_none() => {
                 self.entries.remove(ix);
                 self.unusable += 1;
@@ -603,12 +762,15 @@ impl JumpServerDialog {
                     .map(|(ix, account)| {
                         // The first account is picked, as the checkbox on
                         // the waiting row stood; the rest are left to pick.
-                        let existing = self
-                            .saved
-                            .contains(&(asset.asset_id.clone(), account.alias.clone()))
-                            || self
-                                .saved
-                                .contains(&(asset.asset_id.clone(), account.id.clone()));
+                        let existing = self.saved.contains(&(
+                            org_id.clone(),
+                            asset.asset_id.clone(),
+                            account.alias.clone(),
+                        )) || self.saved.contains(&(
+                            org_id.clone(),
+                            asset.asset_id.clone(),
+                            account.id.clone(),
+                        ));
                         Line {
                             selected: want && ix == 0 && !existing,
                             existing,
@@ -655,10 +817,10 @@ impl JumpServerDialog {
         }
     }
 
-    /// The read is over. A tree that could not be read is an error under
-    /// the form; accounts that could not be read are said above the table,
-    /// which keeps what did come.
-    fn finished(&mut self, result: Result<(), FetchError>, cx: &mut Context<Self>) {
+    /// The read is over. A read where no organization's tree came is an
+    /// error under the form; accounts that could not be read, and assets
+    /// left out, are said above the table, which keeps what did come.
+    fn finished(&mut self, cx: &mut Context<Self>) {
         self.working = None;
         self.started = None;
         let failed = self
@@ -668,17 +830,26 @@ impl JumpServerDialog {
             .count();
         if self.entries.is_empty()
             && self.unusable == 0
-            && let Err(error) = &result
+            && self.disabled == 0
+            && self.orgs_read == 0
+            && !self.org_errors.is_empty()
         {
             self.step = Step::Form;
-            self.error = Some(error.message());
+            self.error = Some(SharedString::from(
+                self.org_errors
+                    .iter()
+                    .map(|message| message.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ));
             cx.notify();
             return;
         }
-        let mut said: Vec<String> = Vec::new();
-        if let Err(error) = &result {
-            said.push(error.message().to_string());
-        }
+        let mut said: Vec<String> = self
+            .org_errors
+            .iter()
+            .map(|message| message.to_string())
+            .collect();
         if failed > 0 {
             said.push(t!("jumpserver.preview.partial", count = failed.to_string()).to_string());
         }
@@ -687,6 +858,15 @@ impl JumpServerDialog {
                 t!(
                     "jumpserver.preview.no_ssh",
                     count = self.unusable.to_string()
+                )
+                .to_string(),
+            );
+        }
+        if self.disabled > 0 {
+            said.push(
+                t!(
+                    "jumpserver.preview.disabled",
+                    count = self.disabled.to_string()
                 )
                 .to_string(),
             );
@@ -723,26 +903,9 @@ impl JumpServerDialog {
             .iter()
             .filter(|entry| entry.read != Detail::Pending)
             .count()
-            + self.unusable;
-        (done, self.entries.len() + self.unusable)
-    }
-
-    /// The source the preview's 已导入 rows are told against: the one
-    /// picked, or a saved one the form's address and organization name the
-    /// same.
-    fn server_for_rows(&self, cx: &App) -> Option<JumpServerServerId> {
-        if let Some(id) = self.chosen {
-            return Some(id);
-        }
-        let base_url = self.url.read(cx).value().trim().to_string();
-        let org = self.chosen_org(cx);
-        let draft = source_draft(&base_url, org.as_ref());
-        self.store
-            .read(cx)
-            .jumpserver_servers()
-            .iter()
-            .find(|server| server.draft().is_same(&draft))
-            .map(|server| server.id)
+            + self.unusable
+            + self.disabled;
+        (done, self.entries.len() + self.unusable + self.disabled)
     }
 
     /// How many hosts the commit button would import.
@@ -849,7 +1012,6 @@ impl JumpServerDialog {
         }
         let typed = self.secret.read(cx).value().to_string();
         let typed = (!typed.is_empty()).then_some(typed);
-        let org = self.chosen_org(cx);
         let rows = self.importing();
         // The drafts, checked before anything is written: a row whose
         // group cannot be made or whose draft is broken says so and stops
@@ -880,53 +1042,75 @@ impl JumpServerDialog {
                 return false;
             }
         }
-        // The source: the one picked, updated with the form; or a saved
-        // one the form names the same, kept; or a new one.
-        let server_id = match self.chosen {
-            Some(id) => {
-                let mut draft = self
-                    .store
-                    .read(cx)
-                    .jumpserver_server(id)
-                    .map(|saved| saved.draft())
-                    .unwrap_or_else(|| source_draft(&base_url, org.as_ref()));
-                draft.base_url = base_url.clone().into();
-                self.store.update(cx, |store, cx| {
-                    store.update_jumpserver_server(id, draft, cx)
-                });
-                id
+        // The sources the rows are entered through: one per organization
+        // they came from. Each is the picked source when it is that
+        // organization's, a saved one the form names the same, or a new
+        // one.
+        let mut used: Vec<Option<OrgChoice>> = Vec::new();
+        for (entry, _) in &rows {
+            let known = used.iter().any(|org| {
+                org.as_ref().map(|org| org.id.as_str())
+                    == entry.org.as_ref().map(|org| org.id.as_str())
+            });
+            if !known {
+                used.push(entry.org.clone());
+            }
+        }
+        let mut servers: HashMap<Option<String>, JumpServerServerId> = HashMap::new();
+        for org in &used {
+            let id = self.source_for_org(org.as_ref(), &base_url, cx);
+            servers.insert(org.as_ref().map(|org| org.id.clone()), id);
+        }
+        match &typed {
+            Some(secret) => {
+                for id in servers.values() {
+                    let secret_ref = self
+                        .store
+                        .read(cx)
+                        .jumpserver_server(*id)
+                        .map(|saved| saved.secret());
+                    if let Some(secret_ref) = secret_ref {
+                        self.store.update(cx, |store, cx| {
+                            store.save_secret(secret_ref, Some(secret.clone()), cx)
+                        });
+                    }
+                }
             }
             None => {
-                let mut draft = source_draft(&base_url, org.as_ref());
-                draft.auth = form_auth(self, cx);
-                self.store.update(cx, |store, cx| {
-                    match store
-                        .jumpserver_servers()
-                        .iter()
-                        .find(|saved| saved.draft().is_same(&draft))
-                        .map(|saved| saved.id)
-                    {
-                        Some(id) => id,
-                        None => store.insert_jumpserver_server(draft, cx),
-                    }
-                })
-            }
-        };
-        if let Some(secret) = typed {
-            let secret_ref = self
-                .store
-                .read(cx)
-                .jumpserver_server(server_id)
-                .map(|saved| saved.secret());
-            if let Some(secret_ref) = secret_ref {
-                self.store.update(cx, |store, cx| {
-                    store.save_secret(secret_ref, Some(secret), cx)
+                // A picked source answered with its saved secret: every
+                // other organization's source gets the same one, or the
+                // hosts imported through it would ask for it again.
+                let origin = self.chosen.and_then(|id| {
+                    self.store
+                        .read(cx)
+                        .jumpserver_server(id)
+                        .map(|saved| saved.secret())
                 });
+                if let Some(origin) = origin {
+                    for id in servers.values().copied() {
+                        if Some(id) == self.chosen {
+                            continue;
+                        }
+                        let target = self
+                            .store
+                            .read(cx)
+                            .jumpserver_server(id)
+                            .map(|saved| saved.secret());
+                        if let Some(target) = target {
+                            self.store.update(cx, |store, cx| {
+                                store.copy_secret(origin.clone(), target, cx)
+                            });
+                        }
+                    }
+                }
             }
         }
         let drafts: Vec<(HostDraft, String, Option<HostOs>)> = rows
             .iter()
-            .map(|(entry, line)| host_draft(entry, line, server_id))
+            .map(|(entry, line)| {
+                let key = entry.org.as_ref().map(|org| org.id.clone());
+                host_draft(entry, line, servers[&key])
+            })
             .collect();
         // Every host of the import, in one go.
         let (_, failures) = self.store.update(cx, |store, cx| {
@@ -955,6 +1139,50 @@ impl JumpServerDialog {
         };
         on_imported(outcome, window, cx);
         true
+    }
+
+    /// The source a row's organization is entered through: the picked
+    /// source when it is that organization's (updated with the address in
+    /// the form), a saved one the form names the same, or a new one with
+    /// the form's login.
+    fn source_for_org(
+        &self,
+        org: Option<&OrgChoice>,
+        base_url: &str,
+        cx: &mut Context<Self>,
+    ) -> JumpServerServerId {
+        let org_id = org.map(|org| org.id.as_str());
+        // The picked source, when the organization is the one it was saved
+        // for: an address typed over it updates it, as before.
+        if let Some(id) = self.chosen {
+            let saved = self
+                .store
+                .read(cx)
+                .jumpserver_server(id)
+                .map(|saved| saved.draft());
+            if let Some(mut draft) = saved.filter(|saved| saved.org.as_deref() == org_id) {
+                draft.base_url = base_url.trim().to_string().into();
+                self.store.update(cx, |store, cx| {
+                    store.update_jumpserver_server(id, draft, cx)
+                });
+                return id;
+            }
+        }
+        let draft = source_draft(base_url, org);
+        let saved = self
+            .store
+            .read(cx)
+            .jumpserver_servers()
+            .iter()
+            .find(|saved| saved.draft().is_same(&draft))
+            .map(|saved| saved.id);
+        if let Some(id) = saved {
+            return id;
+        }
+        let mut draft = draft;
+        draft.auth = form_auth(self, cx);
+        self.store
+            .update(cx, |store, cx| store.insert_jumpserver_server(draft, cx))
     }
 
     /// The inputs of one row, made the first time it is drawn: a bastion
@@ -1482,6 +1710,85 @@ impl JumpServerDialog {
         )
     }
 
+    /// The organization step: every organization the account belongs to,
+    /// ticked ones read together. Only the picked source's organization
+    /// starts ticked; the rest are one click away.
+    fn render_orgs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let all = !self.orgs.is_empty() && self.org_selected.iter().all(|selected| *selected);
+        let busy = self.working.is_some();
+        let rows: Vec<(usize, String, bool)> = self
+            .orgs
+            .iter()
+            .enumerate()
+            .map(|(ix, org)| (ix, org.name.clone(), self.org_selected[ix]))
+            .collect();
+        Form::new().child(
+            Field::new().label(t!("jumpserver.org.label")).child(
+                div().id("jms-org").test_support().w_full().child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .id("jms-org-all-row")
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Checkbox::new("jms-org-all")
+                                        .small()
+                                        .checked(all)
+                                        .disabled(busy)
+                                        .accessibility_label(t!("jumpserver.preview.select_all"))
+                                        .on_click(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.org_selected.fill(*checked);
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(div().text_sm().child(t!("jumpserver.preview.select_all"))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t!("jumpserver.org.multi_hint")),
+                        )
+                        .child(
+                            v_flex()
+                                .id("jms-org-list")
+                                .max_h(rems(18.))
+                                .overflow_y_scroll()
+                                .children(rows.into_iter().map(|(ix, name, checked)| {
+                                    h_flex()
+                                        .id(("jms-org-row", ix))
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Checkbox::new(("jms-org-item", ix))
+                                                .small()
+                                                .checked(checked)
+                                                .disabled(busy)
+                                                .accessibility_label(name.clone())
+                                                .on_click(cx.listener(
+                                                    move |this, checked: &bool, _, cx| {
+                                                        if let Some(selected) =
+                                                            this.org_selected.get_mut(ix)
+                                                        {
+                                                            *selected = *checked;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(div().text_sm().child(name))
+                                })),
+                        ),
+                ),
+            ),
+        )
+    }
+
     fn render_error(&self, cx: &App) -> Option<impl IntoElement> {
         self.error.as_ref().map(|error| {
             div()
@@ -1512,17 +1819,7 @@ impl Render for JumpServerDialog {
             .children(self.render_error(cx))
             .map(|view| match self.step {
                 Step::Form => view.child(self.render_form(cx)),
-                Step::Orgs => view.child(
-                    Form::new().child(
-                        Field::new().label(t!("jumpserver.org.label")).child(
-                            div()
-                                .id("jms-org")
-                                .test_support()
-                                .w_full()
-                                .child(Select::new(&self.org).small()),
-                        ),
-                    ),
-                ),
+                Step::Orgs => view.child(self.render_orgs(cx)),
                 Step::Preview => view
                     .child(self.render_table(window, cx))
                     .child(self.render_requests(cx))
@@ -1604,7 +1901,9 @@ fn form_auth(dialog: &JumpServerDialog, cx: &App) -> JumpServerAuth {
 }
 
 /// The form's values as the background thread takes them: the keychain
-/// handle rather than a read, since reading one blocks.
+/// handle rather than a read, since reading one blocks. Cloned for each
+/// organization read: the keychain is read once per organization.
+#[derive(Clone)]
 struct FormSnapshot {
     base_url: String,
     password_auth: bool,
@@ -1717,9 +2016,10 @@ fn trace_text(trace: &Trace) -> String {
 }
 
 /// The host a line adds: at the asset's own address and port, for show and
-/// for the tree, entered through the bastion, its shell alone (a bastion
-/// serves one channel per connection). The platform the bastion named is
-/// the mark the tree shows: a host behind one is not probed.
+/// for the tree, entered through the bastion, its shell alone (the
+/// sidebar's tools stay off). The platform the bastion named is the mark
+/// until the terminal's own probe, which koko lets run beside the shell,
+/// names the system itself.
 fn host_draft(
     entry: &Entry,
     line: &Line,
@@ -1783,6 +2083,8 @@ pub fn open_jumpserver_import_dialog(
             .overlay_closable(false)
             .child(view.clone());
         let busy = view.read(cx).working.is_some();
+        let none_selected = view.read(cx).orgs.is_empty()
+            || !view.read(cx).org_selected.iter().any(|selected| *selected);
         let connect = {
             let view = view.clone();
             Button::new("jms-connect")
@@ -1826,6 +2128,7 @@ pub fn open_jumpserver_import_dialog(
                             Button::new("jms-next")
                                 .primary()
                                 .label(t!("jumpserver.org.next"))
+                                .disabled(busy || none_selected)
                                 .on_click(move |_, _window, cx| {
                                     view.update(cx, |view, cx| view.read_assets(cx))
                                 })

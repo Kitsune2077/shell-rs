@@ -123,6 +123,9 @@ pub struct AssetRow {
     pub platform: Option<String>,
     /// The ids of the nodes the asset sits in, for its group.
     pub nodes: Vec<String>,
+    /// Whether the bastion has the asset enabled. A disabled one cannot be
+    /// entered, so the import leaves it out.
+    pub is_active: bool,
     /// Empty until the asset's detail was read.
     pub accounts: Vec<AccountRow>,
 }
@@ -158,11 +161,18 @@ pub struct Fetched {
 /// What a read tells the dialog as it goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reading {
-    /// Every asset the account may use, as the tree names them, with the
-    /// requests it took. Told once, as soon as it is read.
-    Tree(Fetched, Vec<Trace>),
+    /// Every asset the account may use in one organization, as the tree
+    /// names them, with the requests it took. Told once per organization,
+    /// as soon as it is read. `org` is the organization's id at the
+    /// bastion, `None` for the session's own.
+    Tree {
+        org: Option<String>,
+        fetched: Fetched,
+        requests: Vec<Trace>,
+    },
     /// One asset's port and accounts; `Err` when they could not be read.
     Detail {
+        org: Option<String>,
         id: String,
         detail: Result<AssetRow, FetchError>,
         requests: Vec<Trace>,
@@ -170,6 +180,13 @@ pub enum Reading {
     /// The requests made since the last telling: the read is ending, or
     /// something went wrong, and what it was doing is worth showing.
     Requests(Vec<Trace>),
+    /// One organization could not be read at all: its tree failed, or the
+    /// credentials could not be resolved. The other organizations of a
+    /// multi-organization read carry on.
+    Failed {
+        org: Option<String>,
+        error: FetchError,
+    },
 }
 
 /// Reads what a bastion host offers. One per wizard run; the dialog drops
@@ -236,6 +253,7 @@ impl JumpServerFetch for ApiFetch {
     ) -> BoxFuture<'static, Result<(), FetchError>> {
         async move {
             let client = client(&read.credentials)?;
+            let org = read.credentials.org.clone();
             block_on(async move {
                 use futures::StreamExt as _;
 
@@ -254,7 +272,11 @@ impl JumpServerFetch for ApiFetch {
                 let fetched = fetched_of(tree);
                 let (_, requests) = client.traces_since(cursor);
                 cursor += requests.len();
-                let _ = progress.try_send(Reading::Tree(fetched.clone(), requests));
+                let _ = progress.try_send(Reading::Tree {
+                    org: org.clone(),
+                    fetched: fetched.clone(),
+                    requests,
+                });
 
                 // The assets already imported go last.
                 let defer: HashSet<String> = read.defer.iter().cloned().collect();
@@ -268,6 +290,7 @@ impl JumpServerFetch for ApiFetch {
                     let progress = &progress;
                     let cursor = &cursor;
                     let stop = &read.stop;
+                    let org = &org;
                     async move {
                         if stop.load(Ordering::Relaxed) {
                             return;
@@ -281,6 +304,7 @@ impl JumpServerFetch for ApiFetch {
                         let (_, requests) = client.traces_since(*cursor.lock().unwrap());
                         *cursor.lock().unwrap() += requests.len();
                         let _ = progress.try_send(Reading::Detail {
+                            org: org.clone(),
                             id: asset.asset_id.clone(),
                             detail,
                             requests,
@@ -329,6 +353,7 @@ async fn listed(client: &shellrs_jumpserver::JumpServerClient) -> Result<AssetTr
                 address: asset.address,
                 parent,
                 platform_type: asset.platform.map(|platform| platform.name),
+                is_active: asset.is_active,
             }
         })
         .collect();
@@ -356,6 +381,7 @@ fn fetched_of(tree: AssetTree) -> Fetched {
                 ssh_port: None,
                 platform: asset.platform_type.clone(),
                 nodes: vec![asset.parent.clone()],
+                is_active: asset.is_active,
                 accounts: Vec::new(),
             })
             .collect(),
@@ -417,6 +443,9 @@ fn detailed(asset: &AssetRow, detail: &AssetDetail) -> AssetRow {
             .filter(|name| !name.trim().is_empty())
             .or(asset.platform.clone()),
         nodes: asset.nodes.clone(),
+        // The detail is the surest word: the tree may not carry the flag at
+        // all, and a disabled asset is nothing to import.
+        is_active: asset.is_active && detail.is_active,
         accounts,
     }
 }
@@ -433,6 +462,7 @@ mod tests {
             ssh_port: None,
             platform: Some("linux".into()),
             nodes: Vec::new(),
+            is_active: true,
             accounts: Vec::new(),
         }
     }
@@ -443,6 +473,7 @@ mod tests {
             protocols: Vec::new(),
             accounts: Vec::new(),
             platform: None,
+            is_active: true,
         };
         let row = detailed(&asset(), &detail);
         assert_eq!(row.accounts.len(), 1);
@@ -475,6 +506,7 @@ mod tests {
             platform: Some(shellrs_jumpserver::Platform {
                 name: "CentOS 7.9".into(),
             }),
+            is_active: true,
         };
         let row = detailed(&asset(), &detail);
         assert_eq!(row.accounts[0].id, "acc-1");
@@ -485,6 +517,24 @@ mod tests {
             Some("CentOS 7.9"),
             "the detail's platform wins"
         );
+    }
+
+    #[test]
+    fn a_disabled_asset_is_marked_not_to_import() {
+        // JumpServer 3 leaves the flag out of the tree and says it in the
+        // detail; the detail wins either way.
+        let detail = AssetDetail {
+            protocols: Vec::new(),
+            accounts: Vec::new(),
+            platform: None,
+            is_active: false,
+        };
+        assert!(!detailed(&asset(), &detail).is_active);
+        let enabled = AssetDetail {
+            is_active: true,
+            ..detail
+        };
+        assert!(detailed(&asset(), &enabled).is_active);
     }
 
     #[test]
@@ -501,6 +551,7 @@ mod tests {
                 address: "10.0.0.9".into(),
                 parent: "1:0".into(),
                 platform_type: Some("linux".into()),
+                is_active: true,
             }],
         };
         let fetched = fetched_of(tree);

@@ -84,6 +84,11 @@ impl SshConnectionConfig {
     pub fn shell_only(&self) -> bool {
         self.login.shell_only
     }
+
+    /// See [`HostLogin::probes_beside_the_shell`].
+    pub fn probes_beside_the_shell(&self) -> bool {
+        self.login.probes_beside_the_shell()
+    }
 }
 
 /// Where the SSH agent listens.

@@ -170,6 +170,7 @@ impl HostStore {
         fn set_host_history_file(id: HostId, file: Option<SharedString>) -> bool;
         fn allow_legacy_algorithms(id: HostId) -> bool;
         fn save_secret(secret: SecretRef, value: Option<String>);
+        fn copy_secret(original: SecretRef, secret: SecretRef);
         fn insert_terminal_group(name: SharedString) -> TerminalGroupId;
         fn rename_terminal_group(id: TerminalGroupId, name: SharedString) -> bool;
         fn set_terminal_group_expanded(id: TerminalGroupId, expanded: bool) -> bool;

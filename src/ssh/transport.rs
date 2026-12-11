@@ -134,8 +134,10 @@ impl SshTerminalTransport {
         // #102) must not keep the shell from showing. A host that refuses or
         // ignores the probe simply keeps whatever mark the host already had.
         // Not on a terminal that carries only its shell: another channel
-        // ends a bastion host's session, and a network device's may hang
-        // (see `HostLogin::shell_only`).
+        // ends an external bastion's session, and a network device's may
+        // hang (see `HostLogin::shell_only`). A JumpServer route is the
+        // exception: koko serves the probe's exec channel beside the shell,
+        // so the asset still gets its own mark.
         let shell_only = self.config.shell_only();
         let mut probe = HostOsProbe::new();
         type Opening<'a> = Pin<Box<dyn Future<Output = Option<Channel<client::Msg>>> + Send + 'a>>;
@@ -148,10 +150,10 @@ impl SshTerminalTransport {
                     .flatten()
             })
         };
-        let mut probe_opening = if shell_only {
-            None
-        } else {
+        let mut probe_opening = if self.config.probes_beside_the_shell() {
             Some(open(probe.command()))
+        } else {
+            None
         };
         let mut probe_channel: Option<Channel<client::Msg>> = None;
 

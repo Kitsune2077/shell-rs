@@ -83,8 +83,20 @@ jumpserver.form.no_secret:
 
 jumpserver.org.label:
   zh-CN: 组织
-  en: Organization
+  en: Organizations
   ja: 組織
+jumpserver.org.multi_hint:
+  zh-CN: 可以多选；同时读取多个组织时，分组的默认路径会以组织名开头。
+  en: "Pick as many as you like; when several are read together, the default group path starts with the organization's name."
+  ja: 複数選択できます。複数の組織を同時に読み込む場合、グループの既定パスは組織名から始まります。
+jumpserver.org.none:
+  zh-CN: 请至少选择一个组织
+  en: Pick at least one organization
+  ja: 組織を 1 つ以上選択してください
+jumpserver.org.failed:
+  zh-CN: 读取组织「%{name}」失败：%{reason}
+  en: "Could not read the organization “%{name}”: %{reason}"
+  ja: 「%{name}」組織を読み込めませんでした：%{reason}
 jumpserver.org.next:
   zh-CN: 读取资产
   en: Read assets
@@ -123,9 +135,9 @@ jumpserver.preview.empty.title:
   en: No assets to connect to were read
   ja: 接続できる資産がありませんでした
 jumpserver.preview.empty.hint:
-  zh-CN: 这个账号在当前组织下没有资产的连接权限，或者资产在别的组织里。可以在堡垒机网页版「我的资产」里核对；有别的组织时，选另一个再读一次。
-  en: The account may have no asset permission in this organization, or the assets are in another one. Check the assets it may use on the bastion's web UI; when there are other organizations, pick another and read again.
-  ja: この組織では資産の接続権限がないか、資産が別の組織にあります。堡垒机のウェブ版「マイ資産」で確認してください。別の組織がある場合は、選び直して読み込んでください。
+  zh-CN: 这个账号在选中的组织下没有资产的连接权限，或者资产在别的组织里。可以在堡垒机网页版「我的资产」里核对；有别的组织时，选另一个再读一次。
+  en: The account may have no asset permission in the chosen organizations, or the assets are in another one. Check the assets it may use on the bastion's web UI; when there are other organizations, pick another and read again.
+  ja: 選択した組織では資産の接続権限がないか、資産が別の組織にあります。JumpServer のウェブ版「マイ資産」で確認してください。別の組織がある場合は、選び直して読み込んでください。
 jumpserver.preview.pick_org:
   zh-CN: 选择组织
   en: Choose organization
@@ -138,6 +150,10 @@ jumpserver.preview.no_ssh:
   zh-CN: 另有 %{count} 个资产没有 SSH 协议（数据库、RDP 等），未列出。
   en: "Another %{count} assets serve no SSH protocol (databases, RDP and the like) and are not listed."
   ja: "ほかに %{count} 件の資産には SSH プロトコルがないため（データベース、RDP など）、一覧に出していません。"
+jumpserver.preview.disabled:
+  zh-CN: 另有 %{count} 个资产在堡垒机上已禁用，无法连接，未列出。
+  en: "Another %{count} assets are disabled on the bastion host and cannot be entered, so they are not listed."
+  ja: "ほかに %{count} 件の資産は JumpServer 上で無効になっており接続できないため、一覧に出していません。"
 jumpserver.preview.no_response:
   zh-CN: 无响应
   en: No response

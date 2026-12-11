@@ -478,6 +478,143 @@ async fn a_real_bastion_lets_the_token_in_and_reaches_the_asset() {
     crate::hang_up(handle, "test finished").await;
 }
 
+/// A command beside the shell, on the same connection: whether koko lets a
+/// second session channel through while the terminal's shell is open. That
+/// is what probing the asset's operating system on such a host needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs SHELLRS_TEST_JMS_URL, _USER, _PASSWORD, _KOKO, _HOST and _ACCOUNT"]
+async fn a_real_bastion_takes_a_command_beside_the_shell() {
+    let Ok(base_url) = std::env::var("SHELLRS_TEST_JMS_URL") else {
+        return;
+    };
+    let user = std::env::var("SHELLRS_TEST_JMS_USER").unwrap();
+    let password = std::env::var("SHELLRS_TEST_JMS_PASSWORD").unwrap();
+    let koko = std::env::var("SHELLRS_TEST_JMS_KOKO").unwrap();
+    let (koko_host, koko_port) = koko.rsplit_once(':').expect("host:port");
+    let target = std::env::var("SHELLRS_TEST_JMS_HOST").unwrap();
+    let account = std::env::var("SHELLRS_TEST_JMS_ACCOUNT").unwrap();
+
+    let mut client = shellrs_jumpserver::JumpServerClient::new(&base_url, "ShellRS test").unwrap();
+    client.set_auth(shellrs_jumpserver::Auth::Password {
+        username: user.clone(),
+        password: Zeroizing::new(password.clone()),
+    });
+    let assets = client.assets().await.unwrap();
+    let mut picked = None;
+    for asset in &assets {
+        let Ok(detail) = client.asset_detail(&asset.id).await else {
+            continue;
+        };
+        if asset.address != target || detail.ssh_port().is_none() {
+            continue;
+        }
+        if let Some(found) = detail.accounts.iter().find(|one| {
+            one.username == account || one.name == account || one.token_name() == account
+        }) {
+            picked = Some((asset.id.clone(), found.token_name().to_string()));
+            break;
+        }
+    }
+    let (asset, account) =
+        picked.unwrap_or_else(|| panic!("no asset at {target} with an account {account}"));
+
+    struct Live(String);
+    impl SecretSource for Live {
+        fn secret(&self, _: &SecretRef) -> Result<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new(self.0.clone())))
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let jump = JumpServerLogin {
+        base_url,
+        host: koko_host.into(),
+        terminal_port: koko_port.parse().unwrap(),
+        org: None,
+        asset,
+        account: account.clone(),
+        sftp: false,
+        auth: JumpServerAuth::Password {
+            username: user.clone(),
+        },
+        secret: SecretRef::jumpserver("live"),
+    };
+    let login = HostLogin::new(&target, 22, &account, LoginMethod::NoPassword).with_route(
+        LoginRoute::JumpServer(JumpServerAccess::Bastion(Box::new(jump))),
+    );
+    let connector = SshConnector::new(data.path().join("known_hosts"), Arc::new(Live(password)))
+        .with_agent(AgentLocation::None)
+        .with_default_key_dir(None);
+    let (prompts, _shutdown) = prompts(false);
+    let (handle, _) = tokio::time::timeout(
+        Duration::from_secs(30),
+        connector.connect(&SshConnectionConfig::from(&login), prompts),
+    )
+    .await
+    .expect("in time")
+    .unwrap();
+
+    // The terminal's shell first, as a double-click opens it.
+    let mut shell = open_shell(
+        &handle,
+        "xterm-256color",
+        PtySize {
+            columns: 120,
+            rows: 30,
+            width: 960,
+            height: 600,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Then a command on a channel of its own, while the shell is open.
+    let probe = tokio::time::timeout(
+        Duration::from_secs(30),
+        open_exec(
+            &handle,
+            "uname -s; cat /etc/os-release",
+            Duration::from_secs(10),
+        ),
+    )
+    .await
+    .expect("the channel opened in time")
+    .expect("the bastion took a command beside the shell");
+    let outcome = probe
+        .finish(LIMITS, tokio::time::sleep(Duration::from_secs(20)))
+        .await
+        .expect("the command finished");
+    eprintln!(
+        "probe stdout: {:?} stderr: {:?}",
+        String::from_utf8_lossy(outcome.stdout.head()),
+        String::from_utf8_lossy(outcome.stderr.head())
+    );
+
+    // And the shell still answers after it.
+    write_shell(&shell, b"echo beside-$((6*7))\r".to_vec())
+        .await
+        .unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut said = Vec::new();
+        while !contains(&said, b"beside-42") {
+            match shell.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => said.extend_from_slice(&data),
+                Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => break,
+                _ => {}
+            }
+        }
+        said
+    })
+    .await
+    .unwrap_or_default();
+    assert!(
+        contains(&said, b"beside-42"),
+        "the shell stopped answering: {}",
+        String::from_utf8_lossy(&said)
+    );
+    crate::hang_up(handle, "test finished").await;
+}
+
 /// Whether `bytes` has `part` somewhere in it.
 fn contains(bytes: &[u8], part: &[u8]) -> bool {
     bytes.windows(part.len()).any(|window| window == part)

@@ -4,6 +4,17 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [Unreleased]
+
+### Added
+
+- Importing from JumpServer can pick several organizations at once: the organization step is a list of checkboxes, the ticked organizations are read together into one table, and each organization keeps a source of its own (its hosts connect through that organization). When several are read at once, the default group path starts with the organization's name, so groups that share a name stay apart.
+- A host entered through JumpServer now probes the system it runs: koko serves a bare command beside the terminal's shell, so after the first connection the host's mark becomes the real system (Ubuntu, CentOS, Windows and the rest) instead of staying on the bastion's platform name.
+
+### Fixed
+
+- Assets disabled on the bastion host, which cannot be entered, are no longer offered for import: they are skipped as their details are read and counted above the table, rather than imported and failing on the first double-click.
+
 ## [0.1.23-beta.5]
 
 ### Fixed

@@ -2373,8 +2373,10 @@ impl HostData {
     }
 
     /// Queue a copy of `original`'s secret into `secret`, as
-    /// [`Self::save_secret`] queues a write.
-    fn copy_secret(&mut self, original: SecretRef, secret: SecretRef) {
+    /// [`Self::save_secret`] queues a write. A source of a JumpServer
+    /// bastion imported at several organizations copies the picked
+    /// source's secret into its own entry this way.
+    pub fn copy_secret(&mut self, original: SecretRef, secret: SecretRef) {
         let job = SecretJob {
             secrets: self.secrets(),
             secret,

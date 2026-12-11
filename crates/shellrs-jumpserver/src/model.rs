@@ -96,7 +96,7 @@ pub struct TreeNodeData {
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct TreeAssetData {
     #[serde(default)]
     pub name: String,
@@ -108,6 +108,24 @@ pub struct TreeAssetData {
     /// Whether the asset serves SFTP on the bastion.
     #[serde(default)]
     pub sftp: bool,
+    /// Whether the asset is enabled. Some servers leave it out of the tree;
+    /// [`AssetDetail`] always says it, and that is what the import goes by.
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+}
+
+impl Default for TreeAssetData {
+    /// An asset the tree says nothing more of is enabled: the key is
+    /// absent on servers that keep it out of the tree.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            address: String::new(),
+            platform_type: String::new(),
+            sftp: false,
+            is_active: true,
+        }
+    }
 }
 
 /// A node of the asset tree, with the group path it stands for.
@@ -134,6 +152,9 @@ pub struct TreeAsset {
     pub parent: String,
     /// The platform's type at the bastion (`linux`, `windows`).
     pub platform_type: Option<String>,
+    /// Whether the asset is enabled, as the tree says it (true when the
+    /// server does not say).
+    pub is_active: bool,
 }
 
 /// Everything the account may use in an organization, as one read of the
@@ -216,6 +237,7 @@ impl AssetTree {
                     address: data.address.clone(),
                     parent: item.parent.clone(),
                     platform_type: Some(data.platform_type.clone()).filter(|kind| !kind.is_empty()),
+                    is_active: data.is_active,
                 }
             })
             .collect();
@@ -360,6 +382,11 @@ pub struct AssetDetail {
     /// mark in the host tree.
     #[serde(default)]
     pub platform: Option<Platform>,
+    /// Whether the asset is enabled. A disabled asset stays in the
+    /// permission lists but cannot be entered, so the import leaves it out.
+    /// Servers that do not say are taken as enabled.
+    #[serde(default = "default_true")]
+    pub is_active: bool,
 }
 
 impl AssetDetail {

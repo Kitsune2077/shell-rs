@@ -28,6 +28,7 @@ fn asset(asset_id: &str, name: &str, address: &str, platform: &str) -> AssetRow 
         ssh_port: None,
         platform: Some(platform.into()),
         nodes: vec!["node-1".into()],
+        is_active: true,
         accounts: Vec::new(),
     }
 }
@@ -52,6 +53,9 @@ fn fake_tree() -> Fetched {
 struct FakeBastion {
     orgs: Vec<OrgChoice>,
     tree: Fetched,
+    /// A tree for one organization, when it differs from `tree`: what a
+    /// multi-organization read sees.
+    trees_by_org: Vec<(String, Fetched)>,
     details: Vec<(String, Result<AssetRow, FetchError>)>,
     /// Wait for ever after the details instead of ending the read: what a
     /// slow bastion looks like while the table is still filling in.
@@ -72,6 +76,7 @@ impl FakeBastion {
                 },
             ],
             tree: fake_tree(),
+            trees_by_org: Vec::new(),
             details: vec![
                 (
                     "asset-1".into(),
@@ -112,17 +117,31 @@ impl JumpServerFetch for FakeBastion {
 
     fn fetch(
         &self,
-        _read: Read,
+        read: Read,
         progress: async_channel::Sender<Reading>,
     ) -> futures::future::BoxFuture<'static, Result<(), FetchError>> {
-        let tree = self.tree.clone();
+        let org = read.credentials.org.clone();
+        let tree = self
+            .trees_by_org
+            .iter()
+            .find(|(org_id, _)| Some(org_id.as_str()) == org.as_deref())
+            .map(|(_, tree)| tree.clone())
+            .unwrap_or_else(|| self.tree.clone());
         let details = self.details.clone();
         let hold = self.hold;
         Box::pin(async move {
-            progress.send(Reading::Tree(tree, Vec::new())).await.ok();
+            progress
+                .send(Reading::Tree {
+                    org: org.clone(),
+                    fetched: tree,
+                    requests: Vec::new(),
+                })
+                .await
+                .ok();
             for (id, detail) in details {
                 progress
                     .send(Reading::Detail {
+                        org: org.clone(),
                         id,
                         detail,
                         requests: Vec::new(),
@@ -324,6 +343,192 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
     });
 }
 
+/// Several organizations ticked at once: their trees are read together,
+/// their groups are told apart by the organization's name, and every host
+/// is entered through its own organization's source.
+#[gpui_kit::test]
+async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets);
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    let other = Fetched {
+        nodes: vec![OrgNode {
+            id: "node-2".into(),
+            path: "测试/华南".into(),
+        }],
+        assets: vec![AssetRow {
+            nodes: vec!["node-2".into()],
+            ..asset("asset-3", "api-01", "10.0.2.1", "Ubuntu")
+        }],
+    };
+    let stored = FakeBastion::stored();
+    let mut details = stored.details.clone();
+    details.push((
+        "asset-3".into(),
+        Ok(AssetRow {
+            accounts: vec![account("acc-root", "root")],
+            ssh_port: Some(22),
+            ..asset("asset-3", "api-01", "10.0.2.1", "Ubuntu")
+        }),
+    ));
+    open_wizard(
+        cx,
+        handle,
+        &workspace,
+        FakeBastion {
+            trees_by_org: vec![("org-2".into(), other)],
+            details,
+            ..stored
+        },
+    );
+    fill_form(cx, handle);
+    in_frame(cx, handle, |window, cx| window.click("jms-connect", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-next").is_some()
+    })
+    .await;
+    // The first organization is ticked; the second is one click away.
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find(("jms-org-item", 0usize)).checked(), Some(true));
+        assert_eq!(window.find(("jms-org-item", 1usize)).checked(), Some(false));
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click(("jms-org-item", 1usize), cx)
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find(("jms-org-item", 1usize)).checked(), Some(true));
+    });
+    in_frame(cx, handle, |window, cx| window.click("jms-next", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        (0..3usize).all(|ix| window.try_find(("jms-status", ix)).is_some())
+    })
+    .await;
+
+    let name_row = |window: &gpui_kit::Window, name: &str| {
+        (0..3usize)
+            .find(|ix| {
+                window
+                    .find(("jms-name", *ix))
+                    .value()
+                    .is_some_and(|value| value == name)
+            })
+            .unwrap_or_else(|| panic!("no row named {name}"))
+    };
+    in_frame(cx, handle, |window, _| {
+        // Both organizations are in the table, each group under its own
+        // organization's name.
+        let web = name_row(window, "web-01（root）");
+        assert_eq!(
+            window.find(("jms-group", web)).value(),
+            Some("默认组织/生产/华东")
+        );
+        let api = name_row(window, "api-01");
+        assert_eq!(
+            window.find(("jms-group", api)).value(),
+            Some("生产/测试/华南")
+        );
+    });
+
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let hosts = store.hosts();
+        let names: Vec<&str> = hosts.iter().map(|host| host.name.as_ref()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        let servers = store.jumpserver_servers();
+        assert_eq!(servers.len(), 2, "{servers:?}");
+        let mut orgs: Vec<&str> = servers.iter().filter_map(|s| s.org.as_deref()).collect();
+        orgs.sort();
+        assert_eq!(orgs, ["org-1", "org-2"]);
+        for host in hosts {
+            let Route::JumpServer(jump) = &host.route else {
+                panic!("{:?}", host.route);
+            };
+            let server = store.jumpserver_server(jump.server).unwrap();
+            match host.name.as_ref() {
+                "web-01（root）" | "db-01" => {
+                    assert_eq!(server.org.as_deref(), Some("org-1"));
+                    assert_eq!(
+                        store.group_path(host.group.unwrap()),
+                        "默认组织 / 生产 / 华东"
+                    );
+                }
+                "api-01" => {
+                    assert_eq!(server.org.as_deref(), Some("org-2"));
+                    assert_eq!(store.group_path(host.group.unwrap()), "生产 / 测试 / 华南");
+                }
+                other => panic!("unexpected host {other}"),
+            }
+        }
+    });
+}
+
+/// An asset the bastion has disabled is not offered, and is counted above
+/// the table: it cannot be entered, so importing it would only fail on the
+/// first double-click.
+#[gpui_kit::test]
+async fn a_disabled_asset_is_not_offered_for_import(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let store = HostStore::empty().with_secrets(secrets);
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    let stored = FakeBastion::stored();
+    let mut details = stored.details.clone();
+    details.retain(|(id, _)| id != "asset-2");
+    details.push((
+        "asset-2".into(),
+        Ok(AssetRow {
+            accounts: vec![account("acc-root", "root")],
+            ssh_port: Some(2222),
+            is_active: false,
+            ..asset("asset-2", "db-01", "10.0.1.2", "Ubuntu")
+        }),
+    ));
+    open_wizard(cx, handle, &workspace, FakeBastion { details, ..stored });
+    fill_form(cx, handle);
+    read_rows(cx, handle).await;
+    // The summary is written when the whole read is over: wait for it, so
+    // the disabled asset's detail has landed before the rows are read.
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-error").is_some()
+    })
+    .await;
+
+    in_frame(cx, handle, |window, _| {
+        let names: Vec<String> = (0..3usize)
+            .filter_map(|ix| window.try_find(("jms-name", ix)))
+            .filter_map(|element| element.value().map(str::to_string))
+            .collect();
+        assert!(
+            names.iter().all(|name| name.starts_with("web-01")),
+            "db-01 is disabled: {names:?}"
+        );
+        assert!(
+            window
+                .find("jms-error")
+                .label()
+                .is_some_and(|error| error.contains("已禁用")),
+            "the table says a disabled asset was left out"
+        );
+    });
+
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let names: Vec<&str> = store
+            .hosts()
+            .iter()
+            .map(|host| host.name.as_ref())
+            .collect();
+        assert_eq!(names, ["web-01（root）"]);
+    });
+}
+
 /// What a slow bastion looks like: the tree is in, the table shows every
 /// asset, and the accounts come one asset at a time. What has come can be
 /// imported before the rest is.
@@ -394,6 +599,7 @@ async fn an_empty_organization_says_so(cx: &mut TestAppContext) {
                 name: "默认组织".into(),
             }],
             tree: Fetched::default(),
+            trees_by_org: Vec::new(),
             details: Vec::new(),
             hold: false,
         },

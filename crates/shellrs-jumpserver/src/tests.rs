@@ -333,7 +333,7 @@ async fn an_asset_detail_names_protocols_and_accounts() {
         (
             200,
             r#"{
-                "id": "asset-1", "name": "web",
+                "id": "asset-1", "name": "web", "is_active": false,
                 "permed_protocols": [{"name": "ssh", "port": 2222, "public": true,
                     "setting": {"sftp_home": "/tmp", "sftp_enabled": true}},
                     {"name": "sftp", "port": 22}],
@@ -351,6 +351,7 @@ async fn an_asset_detail_names_protocols_and_accounts() {
     assert_eq!(detail.ssh_port(), Some(2222));
     assert_eq!(detail.accounts.len(), 2);
     assert_eq!(detail.accounts[1].username, "");
+    assert!(!detail.is_active, "the disabled flag is read");
 }
 
 #[tokio::test]
@@ -370,6 +371,10 @@ async fn an_asset_detail_falls_back_to_the_plain_field_names() {
     let detail = client.asset_detail("asset-1").await.unwrap();
     assert_eq!(detail.ssh_port(), Some(22), "a protocol without a port");
     assert_eq!(detail.accounts[0].id, "acc-1");
+    assert!(
+        detail.is_active,
+        "a server that does not say is taken as enabled"
+    );
 }
 
 #[tokio::test]
@@ -669,6 +674,10 @@ async fn a_tree_is_read_with_its_nodes_and_its_assets() {
     assert_eq!(tree.assets[0].address, "10.0.0.9");
     assert_eq!(tree.assets[0].platform_type.as_deref(), Some("linux"));
     assert_eq!(tree.assets[1].platform_type.as_deref(), Some("windows"));
+    assert!(
+        tree.assets.iter().all(|asset| asset.is_active),
+        "a tree that does not say keeps its assets enabled"
+    );
     // The offset the server named is sent back, until a page is empty.
     let first = stub.received();
     let second = stub.received();
@@ -682,6 +691,21 @@ async fn a_tree_is_read_with_its_nodes_and_its_assets() {
             .target
             .ends_with("/nodes/all-with-assets/tree/?offset=2")
     );
+}
+
+#[tokio::test]
+async fn a_tree_that_says_an_asset_is_disabled_says_so() {
+    let stub = Stub::start(move |_| {
+        (
+            200,
+            r#"[{"id": "a1", "name": "off", "pId": "1", "isParent": false,
+                "meta": {"type": "asset", "data": {"name": "off", "address": "10.0.0.1", "is_active": false}}}]"#
+                .into(),
+        )
+    });
+    let client = key_client(&stub.url);
+    let tree = client.tree().await.unwrap();
+    assert!(!tree.assets[0].is_active);
 }
 
 #[tokio::test]

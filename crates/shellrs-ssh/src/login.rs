@@ -50,11 +50,14 @@ pub struct HostLogin {
     /// How the connection reaches the host.
     pub route: LoginRoute,
     /// The connection carries the terminal and nothing beside it: no
-    /// channel of its own for the system probe or the commands run beside
-    /// the shell. A bastion host that opened ShellRS with a link serves one
-    /// session per connection and ends it when another channel comes and
-    /// goes, as Xshell and OpenSSH never make it do; and a host set to it
-    /// (a switch or firewall that hangs or hangs up on another channel).
+    /// channel of its own for the commands run beside the shell. A bastion
+    /// host that opened ShellRS with a link serves one session per
+    /// connection and ends it when another channel comes and goes, as
+    /// Xshell and OpenSSH never make it do; and a host set to it (a switch
+    /// or firewall that hangs or hangs up on another channel). A JumpServer
+    /// route is the exception for the system probe alone: koko serves a
+    /// bare command beside the shell (v3.10 and v5 alike), which is what
+    /// [`Self::probes_beside_the_shell`] answers.
     pub shell_only: bool,
     /// The one-time codes the host fills in when the server asks for one.
     /// Boxed: few hosts have them, and logins are copied about.
@@ -117,6 +120,20 @@ impl HostLogin {
     /// Whether the way there goes through a JumpServer bastion host.
     pub fn behind_jumpserver(&self) -> bool {
         matches!(self.route, LoginRoute::JumpServer(_))
+    }
+
+    /// Whether the system probe may open a channel of its own even when
+    /// the terminal is shell-only. A JumpServer route may: koko serves an
+    /// exec channel beside the shell (v3.10 and v5 alike), and the asset
+    /// behind it is worth marking for what it runs. Everywhere else a
+    /// shell-only host may hang up on another channel, so it is not
+    /// probed.
+    pub fn probes_beside_the_shell(&self) -> bool {
+        !self.shell_only
+            || matches!(
+                self.route,
+                LoginRoute::JumpServer(JumpServerAccess::Bastion(_))
+            )
     }
 
     /// The same login, as an SFTP client's: its bastion route mints an
@@ -314,6 +331,37 @@ mod tests {
         assert_eq!(login.endpoint(), "root@10.0.0.1:22");
         assert_eq!(login.route, LoginRoute::Direct);
         assert!(!login.shell_only);
+    }
+
+    #[test]
+    fn a_shell_only_bastion_route_still_probes_its_asset() {
+        let bastion = JumpServerLogin {
+            base_url: "https://jms.example.com".into(),
+            host: "jms.example.com".into(),
+            terminal_port: 2222,
+            org: None,
+            asset: "asset-1".into(),
+            account: "root".into(),
+            sftp: false,
+            auth: JumpServerAuth::Password {
+                username: "ops".into(),
+            },
+            secret: SecretRef::jumpserver("source-1"),
+        };
+        let mut login = HostLogin::new("10.0.0.9", 22, "root", LoginMethod::NoPassword).with_route(
+            LoginRoute::JumpServer(JumpServerAccess::Bastion(Box::new(bastion))),
+        );
+        assert!(login.probes_beside_the_shell(), "a bastion route probes");
+        login.shell_only = true;
+        assert!(
+            login.probes_beside_the_shell(),
+            "koko serves a probe channel beside the shell"
+        );
+        // Every other shell-only host hangs up on another channel.
+        login.route = LoginRoute::Direct;
+        assert!(!login.probes_beside_the_shell());
+        login.shell_only = false;
+        assert!(login.probes_beside_the_shell());
     }
 
     #[test]
