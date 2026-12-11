@@ -122,6 +122,8 @@ jobs:
       # Ctrl+Insert copies what is selected there (issue #158).
       - run: "cargo test --locked --test ui terminal::ctrl_insert_copies_the_selection"
       - run: "cargo test --locked --lib app::tray::"
+      # A native file picker that ended up behind the disabled window.
+      - run: "cargo test --locked --lib app::window_health::"
       - run: "cargo test --lib cli::"
       - run: "cargo test --lib update::"
       - run: "cargo test --lib app::paths"
