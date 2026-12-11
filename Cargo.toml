@@ -206,6 +206,7 @@ sysinfo = { version = "0.31.4", default-features = false, features = ["system"] 
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

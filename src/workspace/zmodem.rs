@@ -24,6 +24,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The picker is a native modal window: it disables ShellRS until it
+        // is answered. A remote program may open it at any time, so bring
+        // the window forward first (it may be behind, or hidden in the
+        // tray), and never over the lock screen.
+        if crate::app_lock::is_locked(cx) {
+            self.reply_zmodem(tab, ZmodemReply::Declined, cx);
+            return;
+        }
+        crate::app::bring_forward(window, cx);
         let options = match direction {
             ZmodemDirection::Upload => PathPromptOptions {
                 files: true,

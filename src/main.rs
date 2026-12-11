@@ -86,6 +86,12 @@ fn main() {
                     // Drawn by the processor (a virtual machine without 3D),
                     // ShellRS draws fewer frames.
                     shellrs::app::note_renderer(window, cx);
+                    // A native file picker that a remote program opens while
+                    // ShellRS is behind, hidden or on a monitor that is gone
+                    // disables the window: nothing in it takes a click, the
+                    // close button included. Put the picker back in front.
+                    #[cfg(windows)]
+                    shellrs::app::watch_modal_dialogs(window);
                     let lock = cx.new(|cx| {
                         shellrs::app_lock::AppLock::new(
                             std::sync::Arc::new(shellrs::app_lock::KeychainLockStore),

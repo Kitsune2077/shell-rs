@@ -14,6 +14,7 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 ### Fixed
 
 - Assets disabled on the bastion host, which cannot be entered, are no longer offered for import: they are skipped as their details are read and counted above the table, rather than imported and failing on the first double-click.
+- On Windows, ShellRS could stop taking any mouse click after being open for a long time, the close button included: a remote program starting `rz` / `sz` opens the system's file or folder picker, a native modal window that disables the whole main window. If that picker was behind the window, hidden, or on a monitor that had been unplugged, it could not be seen or answered. The window is now brought forward before the picker, a picker for a locked app is declined, and a watchdog shows the last dialog, moves it onto the current monitor and brings it to the front when the disabled window is clicked.
 
 ## [0.1.23-beta.5]
 
