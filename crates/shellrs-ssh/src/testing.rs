@@ -46,6 +46,22 @@ impl PasswordBy {
     }
 }
 
+/// A connection token as JumpServer's terminal (koko) takes it, for a
+/// server standing in for one ([`TestServer::start_as_koko`]): the user
+/// name is `JMS-` and the id, and the password is the value. Nothing else
+/// is taken, and no `none` method is offered, as on the real one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenLogin {
+    pub id: String,
+    pub value: String,
+}
+
+impl TokenLogin {
+    pub fn takes(&self, user: &str, password: &str) -> bool {
+        user == format!("JMS-{}", self.id) && password == self.value
+    }
+}
+
 static FORKS: Mutex<()> = Mutex::new(());
 
 /// Hold while starting a process, or while making a socket that must refuse
@@ -117,6 +133,7 @@ impl TestServer {
             russh::Preferred::default(),
             PasswordBy::default(),
             Algorithm::Ed25519,
+            None,
         )
         .await
     }
@@ -128,6 +145,7 @@ impl TestServer {
             russh::Preferred::default(),
             by,
             Algorithm::Ed25519,
+            None,
         )
         .await
     }
@@ -143,6 +161,7 @@ impl TestServer {
             preferred,
             PasswordBy::default(),
             Algorithm::Ed25519,
+            None,
         )
         .await
     }
@@ -154,6 +173,21 @@ impl TestServer {
             russh::Preferred::default(),
             PasswordBy::default(),
             host_key,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start`], standing in for JumpServer's terminal port: only
+    /// the connection token `token` logs in, the way koko takes it (see
+    /// [`TokenLogin`]), and no other user or method does.
+    pub async fn start_as_koko(directory: PathBuf, token: TokenLogin) -> std::io::Result<Self> {
+        Self::start_with(
+            directory,
+            russh::Preferred::default(),
+            PasswordBy::default(),
+            Algorithm::Ed25519,
+            Some(token),
         )
         .await
     }
@@ -163,6 +197,7 @@ impl TestServer {
         preferred: russh::Preferred,
         by: PasswordBy,
         host_key: Algorithm,
+        token: Option<TokenLogin>,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
@@ -183,6 +218,7 @@ impl TestServer {
             directory,
             seen: seen.clone(),
             replies: replies.clone(),
+            token,
         };
         let task = tokio::spawn(async move {
             let _ = server.run_on_socket(config, &listener).await;
@@ -228,6 +264,8 @@ struct Listener {
     directory: PathBuf,
     seen: Arc<Mutex<Seen>>,
     replies: Replies,
+    /// The only login taken, when the server stands in for koko.
+    token: Option<TokenLogin>,
 }
 
 impl server::Server for Listener {
@@ -239,6 +277,7 @@ impl server::Server for Listener {
             directory: self.directory.clone(),
             seen: self.seen.clone(),
             replies: self.replies.clone(),
+            token: self.token.clone(),
             channels: HashMap::new(),
             shells: HashSet::new(),
             running: HashSet::new(),
@@ -251,6 +290,7 @@ struct Handler {
     directory: PathBuf,
     seen: Arc<Mutex<Seen>>,
     replies: Replies,
+    token: Option<TokenLogin>,
     channels: HashMap<ChannelId, russh::Channel<server::Msg>>,
     /// The channels running the shell: russh hands every channel's data to
     /// `data`, SFTP's too.
@@ -264,18 +304,24 @@ impl server::Handler for Handler {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> anyhow::Result<server::Auth> {
         lock(&self.seen).sign_ins.push("password");
-        Ok(
-            if user == TEST_USER && password == TEST_PASSWORD && self.by != PasswordBy::KeyboardOnly
-            {
-                server::Auth::Accept
-            } else {
-                // As OpenSSH: asked again, not dropped.
-                server::Auth::Reject {
-                    proceed_with_methods: Some(self.by.methods()),
-                    partial_success: false,
-                }
-            },
-        )
+        let taken = match &self.token {
+            // As koko: the token's user name and its value, and no one else.
+            Some(token) => token.takes(user, password),
+            None => {
+                user == TEST_USER
+                    && password == TEST_PASSWORD
+                    && self.by != PasswordBy::KeyboardOnly
+            }
+        };
+        Ok(if taken {
+            server::Auth::Accept
+        } else {
+            // As OpenSSH: asked again, not dropped.
+            server::Auth::Reject {
+                proceed_with_methods: Some(self.by.methods()),
+                partial_success: false,
+            }
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(

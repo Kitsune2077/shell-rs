@@ -197,9 +197,9 @@ pub enum AuthError {
     KeyboardFailed,
     /// The server accepted none of the methods tried.
     Failed,
-    /// The bastion host did not take the connection token as the user
-    /// name: the token expired before it was used, or the session it named
-    /// is no longer allowed.
+    /// The bastion host did not take the connection token: it expired
+    /// before it was used, or the bastion no longer allows what it named
+    /// (an asset, an account, a way of connecting).
     TokenRejected,
 }
 

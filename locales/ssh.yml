@@ -276,9 +276,9 @@ ssh.auth.failed:
   en: "Authentication failed: the server accepted none of the available methods"
   ja: 認証に失敗しました：サーバーは使用可能な認証方式をいずれも受け付けませんでした
 ssh.jumpserver.token_rejected:
-  zh-CN: 堡垒机未接受连接令牌，它可能已过期，请重新连接
-  en: The bastion host didn't accept the connection token; it may have expired. Connect again
-  ja: JumpServer が接続トークンを受け付けませんでした。期限が切れた可能性があります。再接続してください
+  zh-CN: 堡垒机未接受连接令牌，它可能已过期，请重新连接。反复出现时，请确认堡垒机允许用 SSH 客户端连接这台资产
+  en: The bastion host didn't accept the connection token; it may have expired. Connect again. If it keeps happening, check that the bastion allows this asset to be opened with an SSH client
+  ja: JumpServer が接続トークンを受け付けませんでした。期限が切れた可能性があります。再接続してください。繰り返す場合は、SSH クライアントでの接続がこの資産に許可されているか確認してください
 ssh.jumpserver.source_gone:
   zh-CN: 这台主机所属的 JumpServer 已被删除，请重新从堡垒机导入
   en: "The JumpServer source this host came from is gone. Import from the bastion host again"

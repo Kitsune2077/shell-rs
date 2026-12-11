@@ -5,7 +5,7 @@ sidebar:
   order: 75
 ---
 
-ShellRS は [JumpServer](https://github.com/jumpserver/jumpserver) に接続し、権限のある資産とアカウントをホストとしてインポートできます。ダブルクリックで JumpServer 経由のターミナルが開き、SFTP も外部 CLI も普通のホストと同じように使えます。接続のたびに JumpServer が使い捨てのトークンを発行するので、資産の認証情報は JumpServer の中に留まり、操作は監査されます。コミュニティ版に対応しています（3.10.24 と 5.2.1 で確認済み。4.x の API も同じです）。
+ShellRS は [JumpServer](https://github.com/jumpserver/jumpserver) に接続し、権限のある資産とアカウントをホストとしてインポートできます。ダブルクリックで JumpServer 経由のターミナルが開き、SFTP も外部 CLI も普通のホストと同じように使えます。接続のたびに JumpServer が使い捨てのトークンを発行するので、資産の認証情報は JumpServer の中に留まり、操作は監査されます。コミュニティ版に対応しています。インポートは 3.10.24 と 5.2.1 で、接続（ターミナル・コマンド・SFTP）は koko 3.10.22 と 5.2.1 で確認済みです。
 
 「堡垒机から開く（外部接続）」とは別の機能です。あちらは堡垒机が `ssh://` リンクで ShellRS を起動するもの、こちらは ShellRS が自分から堡垒机の API を読むものです。
 

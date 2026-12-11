@@ -304,14 +304,14 @@ impl JumpServerClient {
         })
     }
 
-    /// Mint a short-lived connection token: its id is the user name an SSH
-    /// client logs in with on the bastion's terminal port.
+    /// Mint a short-lived connection token, for one login at the bastion's
+    /// terminal port: see [`ConnectionToken`] for how that port takes it.
     pub async fn create_connection_token(
         &self,
         asset: &str,
         account: &str,
         protocol: ProtocolKind,
-    ) -> Result<String, Error> {
+    ) -> Result<ConnectionToken, Error> {
         let response = self
             .checked(
                 Method::Post,
@@ -325,10 +325,9 @@ impl JumpServerClient {
                 })),
             )
             .await?;
-        let token: ConnectionToken = response.json().await.map_err(|error| Error::BadResponse {
+        response.json().await.map_err(|error| Error::BadResponse {
             message: error.to_string(),
-        })?;
-        Ok(token.id)
+        })
     }
 
     /// One request with its status checked, so the caller can read the

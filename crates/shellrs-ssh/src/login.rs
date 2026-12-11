@@ -24,10 +24,10 @@ pub enum LoginMethod {
     Key,
     /// Only the SSH agent's keys.
     Agent,
-    /// Nothing but the server's own `none` method, which alone decides: a
-    /// JumpServer connection token is the whole credential, and it is in
-    /// the user name. If the server wants anything else the login is
-    /// refused, never answered with a key or a password.
+    /// Nothing but the server's own `none` method, which alone decides. A
+    /// JumpServer connection token that named no value is tried this way,
+    /// with the token in the user name; if the server wants anything else
+    /// the login is refused, never answered with a key or a password.
     None,
 }
 
@@ -146,8 +146,8 @@ pub enum LoginRoute {
     ProxyCommand(ProxyCommandLogin),
     /// Through a JumpServer bastion host: the connection mints a
     /// short-lived connection token from the bastion's API, then logs in at
-    /// the bastion's terminal port as the token. The asset's own
-    /// credentials never leave the bastion.
+    /// the bastion's terminal port with it. The asset's own credentials
+    /// never leave the bastion.
     JumpServer(JumpServerAccess),
 }
 
@@ -180,8 +180,9 @@ pub struct JumpServerLogin {
     pub org: Option<String>,
     /// The asset to enter, by its id at the bastion, a UUID.
     pub asset: String,
-    /// The account to enter with, by its id; the bastion's `@USER` uses the
-    /// user's own credential.
+    /// The account to enter with, by the name a connection token takes:
+    /// its id on JumpServer 5, its username on 3; the bastion's `@USER`
+    /// uses the user's own credential.
     pub account: String,
     /// Whether the session is an SFTP client's (a `sftp` protocol token),
     /// rather than a terminal's `ssh` one.

@@ -266,10 +266,10 @@ impl SshConnector {
 
     /// Log in to a JumpServer asset through the bastion: mint a connection
     /// token from the bastion's API with the source's saved secret, then
-    /// log in at the bastion's terminal port as the token, which is the
-    /// whole credential and lives in the user name. The asset's own
-    /// credentials never leave the bastion, and every session is audited
-    /// there.
+    /// log in at the bastion's terminal port with it, as koko takes a token
+    /// (v3.10 and v5 alike): the user name is `JMS-` and the token's id,
+    /// and the password is the token's value. The asset's own credentials
+    /// never leave the bastion, and every session is audited there.
     async fn through_jumpserver(
         &self,
         jump: &JumpServerLogin,
@@ -282,9 +282,22 @@ impl SshConnector {
         let mut token_login = login.clone();
         token_login.host = jump.host.clone();
         token_login.port = jump.terminal_port;
-        token_login.user = token;
-        token_login.method = LoginMethod::None;
         token_login.route = LoginRoute::Direct;
+        // A token that named no value has only the way the first versions
+        // tried: the id alone as the user name, by the server's `none`
+        // method.
+        let user = token.user();
+        let password = (!token.value.is_empty()).then_some(token.value);
+        match &password {
+            Some(_) => {
+                token_login.user = user;
+                token_login.method = LoginMethod::Password;
+            }
+            None => {
+                token_login.user = token.id;
+                token_login.method = LoginMethod::None;
+            }
+        }
         let tunnel = self
             .open_route(
                 &token_login.route,
@@ -297,8 +310,16 @@ impl SshConnector {
         let leg = Leg::Host {
             handshake: CONNECT_TIMEOUT,
         };
-        self.log_in(tunnel, &token_login, leg, broker, secrets, forwarded)
-            .await
+        self.log_in_with(
+            tunnel,
+            &token_login,
+            leg,
+            broker,
+            secrets,
+            forwarded,
+            password.as_ref(),
+        )
+        .await
     }
 
     /// A stream to `host:port` by `route`: a socket, through the proxy, or a
@@ -350,6 +371,23 @@ impl SshConnector {
         secrets: &SharedSecretSource,
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
     ) -> Result<(SshHandle, String)> {
+        self.log_in_with(tunnel, login, leg, broker, secrets, forwarded, None)
+            .await
+    }
+
+    /// [`Self::log_in`], logging in with a JumpServer connection token's
+    /// value as the password when there is one: see [`token_login`].
+    #[allow(clippy::too_many_arguments)]
+    async fn log_in_with(
+        &self,
+        tunnel: Tunnel,
+        login: &HostLogin,
+        leg: Leg<'_>,
+        broker: &Arc<SshPrompts>,
+        secrets: &SharedSecretSource,
+        forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
+        token: Option<&Zeroizing<String>>,
+    ) -> Result<(SshHandle, String)> {
         let (jump_host, handshake) = match leg {
             Leg::Host { handshake } => (None, handshake),
             Leg::Jump { name, handshake } => (Some(name), handshake),
@@ -377,7 +415,7 @@ impl SshConnector {
         };
         let mut shutdown = broker.shutdown_receiver();
         tokio::select! {
-            result = authenticate(&mut handle, login, secrets, self, prompts) => result?,
+            result = authenticate(&mut handle, login, secrets, self, prompts, token) => result?,
             _ = shutdown.changed() => bail!(ConnectError::Cancelled),
         }
         let fingerprint = lock(&fingerprint).clone();
@@ -1102,14 +1140,14 @@ fn read_known_keys(host: &str, port: u16, path: &Path) -> Result<Vec<(usize, Pub
 /// The user agent the JumpServer API is called with.
 const JUMPSERVER_USER_AGENT: &str = "ShellRS";
 
-/// Mint a connection token at `jump`'s bastion, authenticating the API
-/// with the source's saved secret. The keychain read goes through
-/// [`read_secret`], and the HTTP client is async: nothing here blocks a
-/// worker.
+/// Mint a connection token at `jump`'s bastion, to log in with at its
+/// terminal port, authenticating the API with the source's saved secret.
+/// The keychain read goes through [`read_secret`], and the HTTP client is
+/// async: nothing here blocks a worker.
 async fn mint_jumpserver_token(
     jump: &JumpServerLogin,
     secrets: &SharedSecretSource,
-) -> Result<String> {
+) -> Result<shellrs_jumpserver::ConnectionToken> {
     let saved = read_secret(secrets, &jump.secret).await.ok_or_else(|| {
         anyhow!(RouteFailure::JumpServer {
             problem: JumpServerProblem::NoSecret,
@@ -1192,27 +1230,50 @@ async fn authenticate(
     secrets: &SharedSecretSource,
     connector: &SshConnector,
     broker: Asker<'_>,
+    token: Option<&Zeroizing<String>>,
 ) -> Result<()> {
     let mut typed = None;
-    authenticate_steps(handle, login, secrets, connector, broker, &mut typed).await?;
+    authenticate_steps(handle, login, secrets, connector, broker, token, &mut typed).await?;
     if let Some(password) = typed {
         secrets.accepted(&login.password, &password);
     }
     Ok(())
 }
 
+/// Log in with a JumpServer connection token. The bastion's terminal port
+/// (koko) offers no `none` method, on v3.10 as on v5: a token is a password
+/// login, the user name `JMS-<id>` and the value the password. One attempt,
+/// and nobody is asked anything: a token not taken has expired or is no
+/// longer allowed, and no answer would change that.
+async fn token_login(handle: &mut SshHandle, user: &str, value: &str) -> Result<()> {
+    let taken = handle
+        .authenticate_password(user, value.to_string())
+        .await
+        .map_err(|_| anyhow!(AuthError::TokenRejected))?
+        .success();
+    if taken {
+        return Ok(());
+    }
+    bail!(AuthError::TokenRejected)
+}
+
 /// [`authenticate`], `typed` set to the password the user typed that the
-/// server took, if any.
+/// server took, if any. A connection token's value, when there is one, is
+/// the whole login: see [`token_login`].
 async fn authenticate_steps(
     handle: &mut SshHandle,
     login: &HostLogin,
     secrets: &SharedSecretSource,
     connector: &SshConnector,
     broker: Asker<'_>,
+    token: Option<&Zeroizing<String>>,
     typed: &mut Option<Zeroizing<String>>,
 ) -> Result<()> {
     let user = login.user.as_str();
     let method = login.method;
+    if let Some(value) = token {
+        return token_login(handle, user, value).await;
+    }
     let first = handle
         .authenticate_none(user)
         .await
@@ -1221,9 +1282,9 @@ async fn authenticate_steps(
         return Ok(());
     }
     if method == LoginMethod::None {
-        // A connection token is the whole credential, and it is in the
-        // user name: if the server wants anything else, the token no
-        // longer opens what it was minted for.
+        // A connection token that named no value is tried by the server's
+        // own `none` method alone: if the server wants anything else, the
+        // token no longer opens what it was minted for.
         bail!(AuthError::TokenRejected);
     }
     let mut methods = remaining_methods(first);
@@ -2091,6 +2152,10 @@ mod tests {
 
 /// Which way a password login signs in, against servers that take it in
 /// different ways.
+#[cfg(test)]
+#[path = "jumpserver_tests.rs"]
+mod jumpserver_tests;
+
 #[cfg(test)]
 mod sign_in_tests {
     use std::sync::{Arc, Mutex, Weak};

@@ -3,6 +3,7 @@
 //! spell differently have their aliases.
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 /// An organization (组织): assets, nodes and accounts all live inside one,
 /// chosen per request with the `X-JMS-ORG` header.
@@ -399,9 +400,46 @@ impl ProtocolKind {
     }
 }
 
-/// A minted connection token: its id is what an SSH client hands the
-/// bastion host as the user name on its terminal port.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// A minted connection token. The bastion's terminal (koko) takes it as a
+/// password login: the user name is `JMS-` and the id, and the password is
+/// the value. It offers no `none` method, so the id alone opens nothing.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionToken {
     pub id: String,
+    /// The password the token logs in with: wiped when dropped, and never
+    /// shown by `Debug`.
+    pub value: Zeroizing<String>,
+}
+
+impl ConnectionToken {
+    /// The user name the terminal port logs the token in as.
+    pub fn user(&self) -> String {
+        format!("JMS-{}", self.id)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ConnectionToken {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Plain {
+            id: String,
+            #[serde(default)]
+            value: String,
+        }
+        let plain = Plain::deserialize(deserializer)?;
+        Ok(Self {
+            id: plain.id,
+            value: Zeroizing::new(plain.value),
+        })
+    }
+}
+
+/// Never the value: it is the token's password.
+impl std::fmt::Debug for ConnectionToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionToken")
+            .field("id", &self.id)
+            .field("value", &"<hidden>")
+            .finish()
+    }
 }

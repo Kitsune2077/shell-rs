@@ -5,7 +5,7 @@ sidebar:
   order: 75
 ---
 
-ShellRS can read assets from a [JumpServer](https://github.com/jumpserver/jumpserver) bastion and add them, with their accounts, as saved hosts: a double-click opens a terminal through the bastion, and SFTP and the external CLI work as they do for any host. Every connection mints a one-time token at the bastion, so the assets' own credentials stay there, and every session is audited there. Community Edition works: verified on 3.10.24 and 5.2.1, and 4.x speaks the same API.
+ShellRS can read assets from a [JumpServer](https://github.com/jumpserver/jumpserver) bastion and add them, with their accounts, as saved hosts: a double-click opens a terminal through the bastion, and SFTP and the external CLI work as they do for any host. Every connection mints a one-time token at the bastion, so the assets' own credentials stay there, and every session is audited there. Community Edition works: the import was verified on 3.10.24 and 5.2.1, and connecting — a terminal, a command, SFTP — end to end through koko 3.10.22 and 5.2.1.
 
 This is not [Opening from a bastion host](opening-from-a-bastion-host.md): there the bastion launches ShellRS with an `ssh://` link; here ShellRS itself reads the bastion's API.
 

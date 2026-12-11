@@ -4,6 +4,12 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
+## [0.1.23-beta.5]
+
+### Fixed
+
+- Opening an asset imported from a JumpServer bastion host connects again. The bastion's terminal port takes a connection token as a password login — the user name `JMS-` and the token's id, the token's value as the password — and offers no `none` method (v3.10 as v5). ShellRS sent the id alone and was refused, with “The bastion host didn't accept the connection token”. Verified end to end, a terminal, a command and SFTP through the bastion, against koko 3.10.22 and 5.2.1.
+
 ## [0.1.23-beta.4]
 
 ### Fixed

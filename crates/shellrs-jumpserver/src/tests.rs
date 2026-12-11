@@ -387,7 +387,7 @@ async fn a_connection_token_is_minted_with_its_protocol() {
             (
                 200,
                 format!(
-                    r#"{{"id": "token-{served}", "asset": "a1", "account": "acc-1", "protocol": "{served}"}}"#,
+                    r#"{{"id": "token-{served}", "value": "secret-{served}", "asset": "a1", "account": "acc-1", "protocol": "{served}"}}"#,
                 ),
             )
         });
@@ -396,7 +396,14 @@ async fn a_connection_token_is_minted_with_its_protocol() {
             .create_connection_token("a1", "acc-1", protocol)
             .await
             .unwrap();
-        assert_eq!(token, format!("token-{spelling}"));
+        assert_eq!(token.id, format!("token-{spelling}"));
+        assert_eq!(token.value.as_str(), format!("secret-{spelling}"));
+        // How the bastion's terminal port takes it: the id in the user
+        // name, the value as the password.
+        assert_eq!(token.user(), format!("JMS-token-{spelling}"));
+        let shown = format!("{token:?}");
+        assert!(shown.contains(&token.id), "{shown}");
+        assert!(!shown.contains(token.value.as_str()), "{shown}");
         let body: Value = serde_json::from_str(&stub.received().body).unwrap();
         assert_eq!(body["asset"], "a1");
         assert_eq!(body["account"], "acc-1");
@@ -845,7 +852,10 @@ async fn a_real_bastion_gives_orgs_assets_and_a_token() {
             .create_connection_token(&asset.id, detail.accounts[0].token_name(), protocol)
             .await
             .unwrap();
-        assert!(!token.is_empty(), "an empty connection token");
+        assert!(!token.id.is_empty(), "an empty connection token");
+        // Without its value there is no way in: the terminal port takes the
+        // token as a password login.
+        assert!(!token.value.is_empty(), "the connection token has no value");
     }
 }
 
