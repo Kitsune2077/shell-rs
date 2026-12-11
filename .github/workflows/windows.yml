@@ -25,6 +25,7 @@ on:
       - "crates/shellrs-hosts/Cargo.toml"
       - "crates/shellrs-hosts/src/private_key.rs"
       - "src/app/window_hiding.rs"
+      - "src/app/window_health.rs"
       - "src/app/tray.rs"
       - "src/app/tray/**"
       - "src/app/quit.rs"
