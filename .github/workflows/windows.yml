@@ -76,6 +76,7 @@ on:
       - ".cargo/config.toml"
       - "scripts/windows-runtime.ps1"
       - "scripts/windows-conpty.ps1"
+  workflow_dispatch:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
