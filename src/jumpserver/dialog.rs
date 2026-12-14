@@ -2085,55 +2085,53 @@ pub fn open_jumpserver_import_dialog(
         let busy = view.read(cx).working.is_some();
         let none_selected = view.read(cx).orgs.is_empty()
             || !view.read(cx).org_selected.iter().any(|selected| *selected);
-        let connect = {
-            let view = view.clone();
-            Button::new("jms-connect")
-                .label(t!("jumpserver.form.connect"))
-                .small()
-                .loading(busy)
-                .disabled(busy)
-                .on_click(move |_, window, cx| view.update(cx, |view, cx| view.connect(window, cx)))
-        };
         let cancel = DialogClose::new().trigger(|button| button.label(t!("common.cancel")));
+        // The footer every import dialog has: Cancel, then the step's primary
+        // action, both the default size, right-aligned by `DialogFooter`.
         let footer = match step {
-            Step::Form | Step::Preview => DialogFooter::new()
-                .w_full()
-                .justify_between()
-                .child(connect)
+            Step::Form => {
+                let view = view.clone();
+                DialogFooter::new()
+                    .child(cancel)
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("jms-connect")
+                                .primary()
+                                .label(t!("jumpserver.form.connect"))
+                                .loading(busy)
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |view, cx| view.connect(window, cx))
+                                }),
+                        ),
+                    )
+            }
+            Step::Preview => DialogFooter::new()
+                .child(cancel)
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(cancel)
-                        .when(step == Step::Preview, |side| {
-                            side.child(
-                                DialogAction::new().child(
-                                    Button::new("commit")
-                                        .primary()
-                                        .label(tn!("jumpserver.import.commit", count))
-                                        .disabled(count == 0),
-                                ),
-                            )
-                        }),
+                    DialogAction::new().child(
+                        Button::new("commit")
+                            .primary()
+                            .label(tn!("jumpserver.import.commit", count))
+                            .disabled(count == 0),
+                    ),
                 ),
-            Step::Orgs => DialogFooter::new()
-                .w_full()
-                .justify_between()
-                .child(connect)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(cancel)
-                        .child(DialogAction::new().child({
-                            let view = view.clone();
+            Step::Orgs => {
+                let view = view.clone();
+                DialogFooter::new()
+                    .child(cancel)
+                    .child(
+                        DialogAction::new().child(
                             Button::new("jms-next")
                                 .primary()
                                 .label(t!("jumpserver.org.next"))
                                 .disabled(busy || none_selected)
                                 .on_click(move |_, _window, cx| {
                                     view.update(cx, |view, cx| view.read_assets(cx))
-                                })
-                        })),
-                ),
+                                }),
+                        ),
+                    )
+            }
         };
         let view_commit = view.clone();
         dialog
