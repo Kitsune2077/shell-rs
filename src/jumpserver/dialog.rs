@@ -499,6 +499,11 @@ impl JumpServerDialog {
         }
         let snapshot = self.form_snapshot(cx);
         self.multi_org = orgs.len() > 1;
+        // A source this bastion already has for a ticked organization gets
+        // the secret that just logged in, before anything is read: reading
+        // an organization again is also how a source imported before its
+        // secret was kept is repaired, with no row left to import.
+        self.remember_secrets(&orgs, cx);
         // What each organization's source has hosts of already: computed
         // now, from the sources as they stand before this import.
         self.saved.clear();
@@ -624,6 +629,40 @@ impl JumpServerDialog {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Write the secret that just logged in into every ticked
+    /// organization's source that already exists. A source imported before
+    /// its secret was kept has the hosts but no way to mint tokens; reading
+    /// its organization again repairs it, even when every row is 已导入.
+    fn remember_secrets(&mut self, orgs: &[Option<OrgChoice>], cx: &mut Context<Self>) {
+        let Some(secret) = self.login_secret.clone() else {
+            return;
+        };
+        let base_url = self.url.read(cx).value().trim().to_string();
+        let mut targets = Vec::new();
+        {
+            let store = self.store.read(cx);
+            for org in orgs {
+                let draft = source_draft(&base_url, org.as_ref());
+                let saved = store
+                    .jumpserver_servers()
+                    .iter()
+                    .find(|saved| saved.draft().is_same(&draft))
+                    .map(|saved| saved.id);
+                if let Some(id) = saved
+                    && let Some(secret_ref) =
+                        store.jumpserver_server(id).map(|saved| saved.secret())
+                {
+                    targets.push(secret_ref);
+                }
+            }
+        }
+        for target in targets {
+            let value = secret.as_str().to_string();
+            self.store
+                .update(cx, |store, cx| store.save_secret(target, Some(value), cx));
+        }
     }
 
     /// One thing the read told.

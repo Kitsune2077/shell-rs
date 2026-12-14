@@ -484,6 +484,69 @@ async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppCon
     });
 }
 
+/// A source whose assets are all imported but whose secret is gone (an
+/// import from before the secret was written into every organization's
+/// source) is repaired by reading its organization again: the login's
+/// secret is saved even though no row is left to import.
+#[gpui_kit::test]
+async fn reading_an_organization_again_repairs_its_missing_secret(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets.clone());
+    // The source and one of its assets, as a broken import left them.
+    let server = HostData::insert_jumpserver_server(
+        &mut store,
+        shellrs::host::JumpServerServerDraft {
+            name: "jms.example.com · 默认组织".into(),
+            base_url: "https://jms.example.com".into(),
+            org: Some("org-1".into()),
+            org_name: Some("默认组织".into()),
+            auth: JumpServerAuth::Password {
+                username: "admin".into(),
+            },
+            ssh_port: 2222,
+        },
+    );
+    HostData::insert(
+        &mut store,
+        shellrs::host::HostDraft::new(
+            "web-01（root）",
+            "10.0.1.1",
+            22,
+            "root",
+            AuthKind::NoPassword,
+            None,
+        )
+        .with_route(Route::JumpServer(JumpServerRoute::new(
+            server, "asset-1", "acc-root",
+        ))),
+    );
+    assert!(
+        secrets
+            .get(&store.jumpserver_server(server).unwrap().secret())
+            .unwrap()
+            .is_none()
+    );
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
+    fill_form(cx, handle);
+    // Connect and read, then stop: nothing is imported this time.
+    read_rows(cx, handle).await;
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        assert_eq!(store.hosts().len(), 1, "nothing new was imported");
+        assert_eq!(
+            secrets
+                .get(&store.jumpserver_server(server).unwrap().secret())
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("the-password"),
+            "the read repaired the source's secret"
+        );
+    });
+}
+
 /// An asset the bastion has disabled is not offered, and is counted above
 /// the table: it cannot be entered, so importing it would only fail on the
 /// first double-click.
