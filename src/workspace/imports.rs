@@ -10,8 +10,7 @@ use gpui_kit::*;
 use crate::analytics::Counter;
 use crate::app::{
     ImportElecterm, ImportJumpServer, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt,
-    ImportSshConfig,
-    ImportTabby, ImportXshell,
+    ImportSshConfig, ImportTabby, ImportXshell,
 };
 use crate::host::{ImportOutcome, ImportSource, open_import_dialog};
 use crate::i18n::{t, tn};

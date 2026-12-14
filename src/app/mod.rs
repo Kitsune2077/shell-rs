@@ -15,9 +15,9 @@ mod shortcuts;
 mod system_hotkey;
 #[cfg(windows)]
 mod tray;
+mod window_decorations;
 #[cfg(windows)]
 mod window_health;
-mod window_decorations;
 mod window_hiding;
 
 pub use actions::*;
@@ -44,9 +44,9 @@ pub use system_hotkey::{system_hotkey_available, take_system_hotkey_press};
 pub use tray::listen_for_tray;
 #[cfg(windows)]
 pub(crate) use tray::sync as sync_window_tray;
+pub use window_decorations::SystemTitleBar;
 #[cfg(windows)]
 pub use window_health::watch_modal_dialogs;
-pub use window_decorations::SystemTitleBar;
 pub use window_hiding::{
     MainWindow, bring_forward, close_main_window, hide_when_closed, quit_on_close, restore_window,
     send_back,
