@@ -349,7 +349,7 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
 #[gpui_kit::test]
 async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppContext) {
     let secrets = Arc::new(InMemorySecretStore::default());
-    let store = HostStore::empty().with_secrets(secrets);
+    let store = HostStore::empty().with_secrets(secrets.clone());
     let (handle, workspace) = open_workspace_with_store(cx, store);
     let other = Fetched {
         nodes: vec![OrgNode {
@@ -444,6 +444,23 @@ async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppCon
         let mut orgs: Vec<&str> = servers.iter().filter_map(|s| s.org.as_deref()).collect();
         orgs.sort();
         assert_eq!(orgs, ["org-1", "org-2"]);
+        // Every organization's source carries the password that logged in:
+        // a host of any of them can mint its own token.
+        for server in servers {
+            assert_eq!(
+                secrets
+                    .get(&server.secret())
+                    .unwrap()
+                    .as_deref()
+                    .map(String::as_str),
+                Some("the-password"),
+                "{}",
+                server
+                    .org
+                    .as_deref()
+                    .unwrap_or("the session's own organization")
+            );
+        }
         for host in hosts {
             let Route::JumpServer(jump) = &host.route else {
                 panic!("{:?}", host.route);

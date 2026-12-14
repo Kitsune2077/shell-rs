@@ -53,6 +53,17 @@ pub struct Credentials {
     pub auth: Auth,
 }
 
+impl Credentials {
+    /// The secret this login authenticated with, for saving into every
+    /// source an import writes: a copy of it, zeroized when dropped.
+    pub fn secret(&self) -> Zeroizing<String> {
+        match &self.auth {
+            Auth::Password { password, .. } => password.clone(),
+            Auth::AccessKey { secret, .. } => secret.clone(),
+        }
+    }
+}
+
 /// Never the secrets themselves.
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

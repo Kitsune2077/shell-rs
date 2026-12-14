@@ -163,6 +163,12 @@ pub struct JumpServerDialog {
     password_auth: bool,
     user: Entity<InputState>,
     secret: Entity<InputState>,
+    /// The secret the login answered with, whichever field it came from:
+    /// every source the import writes gets it, so each organization can
+    /// mint its own tokens. This is what the form may have cleared after
+    /// the login — a picked source's secret is read from the keychain and
+    /// kept here until the dialog closes.
+    login_secret: Option<Zeroizing<String>>,
     /// The organizations the account belongs to, as the org step offers
     /// them, and which are ticked to be read. Empty when the bastion named
     /// none: the session's own organization is read.
@@ -271,6 +277,7 @@ impl JumpServerDialog {
             password_auth: true,
             user: cx.new(|cx| InputState::new(window, cx)),
             secret: cx.new(|cx| InputState::new(window, cx)),
+            login_secret: None,
             orgs: Vec::new(),
             org_selected: Vec::new(),
             multi_org: false,
@@ -417,7 +424,10 @@ impl JumpServerDialog {
             let outcome = cx
                 .background_spawn(async move {
                     let credentials = resolve_credentials(snapshot)?;
-                    Ok::<_, SharedString>(fetcher.orgs(credentials).await)
+                    let secret = credentials.secret();
+                    Ok::<_, SharedString>(
+                        fetcher.orgs(credentials).await.map(|orgs| (orgs, secret)),
+                    )
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match outcome {
@@ -435,14 +445,15 @@ impl JumpServerDialog {
 
     fn got_orgs(
         &mut self,
-        orgs: Result<Vec<OrgChoice>, FetchError>,
+        orgs: Result<(Vec<OrgChoice>, Zeroizing<String>), FetchError>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.working = None;
         match orgs {
             Err(error) => self.error = Some(error.message()),
-            Ok(orgs) => {
+            Ok((orgs, secret)) => {
+                self.login_secret = Some(secret);
                 self.orgs = orgs;
                 // The org step starts on the picked source's organization,
                 // or on the first: a second one is one click away.
@@ -1001,7 +1012,10 @@ impl JumpServerDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.import_count() == 0 {
+        // Rows are imported from the preview only: the form's and the org
+        // step's primary buttons answer Confirm too (they share the footer
+        // with 取消), and a stray one must not write anything.
+        if self.step != Step::Preview || self.import_count() == 0 {
             return false;
         }
         let base_url = self.url.read(cx).value().trim().to_string();
@@ -1061,7 +1075,16 @@ impl JumpServerDialog {
             let id = self.source_for_org(org.as_ref(), &base_url, cx);
             servers.insert(org.as_ref().map(|org| org.id.clone()), id);
         }
-        match &typed {
+        // The secret the login answered with is written into every source
+        // the rows are entered through, the picked one included: each
+        // organization mints its own tokens, so each needs its own entry.
+        // The typed field answers while the login kept it; a form whose
+        // secret is gone falls back to copying the picked source's entry.
+        let secret = self
+            .login_secret
+            .clone()
+            .or_else(|| typed.clone().map(Zeroizing::new));
+        match secret {
             Some(secret) => {
                 for id in servers.values() {
                     let secret_ref = self
@@ -1070,16 +1093,18 @@ impl JumpServerDialog {
                         .jumpserver_server(*id)
                         .map(|saved| saved.secret());
                     if let Some(secret_ref) = secret_ref {
+                        let value = secret.as_str().to_string();
                         self.store.update(cx, |store, cx| {
-                            store.save_secret(secret_ref, Some(secret.clone()), cx)
+                            store.save_secret(secret_ref, Some(value), cx)
                         });
                     }
                 }
             }
             None => {
-                // A picked source answered with its saved secret: every
-                // other organization's source gets the same one, or the
-                // hosts imported through it would ask for it again.
+                // No login secret is at hand (the dialog was driven past
+                // its form): copy the picked source's saved entry into
+                // every other organization's, or the hosts imported
+                // through them would ask for it again.
                 let origin = self.chosen.and_then(|id| {
                     self.store
                         .read(cx)
@@ -2092,14 +2117,16 @@ pub fn open_jumpserver_import_dialog(
             Step::Form => {
                 let view = view.clone();
                 DialogFooter::new().child(cancel).child(
-                    Button::new("jms-connect")
-                        .primary()
-                        .label(t!("jumpserver.form.connect"))
-                        .loading(busy)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            view.update(cx, |view, cx| view.connect(window, cx))
-                        }),
+                    DialogAction::new().child(
+                        Button::new("jms-connect")
+                            .primary()
+                            .label(t!("jumpserver.form.connect"))
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |view, cx| view.connect(window, cx))
+                            }),
+                    ),
                 )
             }
             Step::Preview => DialogFooter::new().child(cancel).child(
@@ -2113,13 +2140,15 @@ pub fn open_jumpserver_import_dialog(
             Step::Orgs => {
                 let view = view.clone();
                 DialogFooter::new().child(cancel).child(
-                    Button::new("jms-next")
-                        .primary()
-                        .label(t!("jumpserver.org.next"))
-                        .disabled(busy || none_selected)
-                        .on_click(move |_, _window, cx| {
-                            view.update(cx, |view, cx| view.read_assets(cx))
-                        }),
+                    DialogAction::new().child(
+                        Button::new("jms-next")
+                            .primary()
+                            .label(t!("jumpserver.org.next"))
+                            .disabled(busy || none_selected)
+                            .on_click(move |_, _window, cx| {
+                                view.update(cx, |view, cx| view.read_assets(cx))
+                            }),
+                    ),
                 )
             }
         };
