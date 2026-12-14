@@ -2091,46 +2091,36 @@ pub fn open_jumpserver_import_dialog(
         let footer = match step {
             Step::Form => {
                 let view = view.clone();
-                DialogFooter::new()
-                    .child(cancel)
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("jms-connect")
-                                .primary()
-                                .label(t!("jumpserver.form.connect"))
-                                .loading(busy)
-                                .disabled(busy)
-                                .on_click(move |_, window, cx| {
-                                    view.update(cx, |view, cx| view.connect(window, cx))
-                                }),
-                        ),
-                    )
+                DialogFooter::new().child(cancel).child(
+                    Button::new("jms-connect")
+                        .primary()
+                        .label(t!("jumpserver.form.connect"))
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |view, cx| view.connect(window, cx))
+                        }),
+                )
             }
-            Step::Preview => DialogFooter::new()
-                .child(cancel)
-                .child(
-                    DialogAction::new().child(
-                        Button::new("commit")
-                            .primary()
-                            .label(tn!("jumpserver.import.commit", count))
-                            .disabled(count == 0),
-                    ),
+            Step::Preview => DialogFooter::new().child(cancel).child(
+                DialogAction::new().child(
+                    Button::new("commit")
+                        .primary()
+                        .label(tn!("jumpserver.import.commit", count))
+                        .disabled(count == 0),
                 ),
+            ),
             Step::Orgs => {
                 let view = view.clone();
-                DialogFooter::new()
-                    .child(cancel)
-                    .child(
-                        DialogAction::new().child(
-                            Button::new("jms-next")
-                                .primary()
-                                .label(t!("jumpserver.org.next"))
-                                .disabled(busy || none_selected)
-                                .on_click(move |_, _window, cx| {
-                                    view.update(cx, |view, cx| view.read_assets(cx))
-                                }),
-                        ),
-                    )
+                DialogFooter::new().child(cancel).child(
+                    Button::new("jms-next")
+                        .primary()
+                        .label(t!("jumpserver.org.next"))
+                        .disabled(busy || none_selected)
+                        .on_click(move |_, _window, cx| {
+                            view.update(cx, |view, cx| view.read_assets(cx))
+                        }),
+                )
             }
         };
         let view_commit = view.clone();
