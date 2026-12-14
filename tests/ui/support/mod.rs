@@ -16,9 +16,9 @@ pub use shellrs::app::{
     CopyCredentialPublicKey, CopyHostAddress, CopyHostId, DeleteCredential, DeleteForward,
     DeleteGroup, DeleteHost, DisconnectTerminal, EditCredential, EditForward, EditHost,
     ExpandAllGroups, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, InstallCliCommand,
-    NewHostInGroup, NewLocalTerminal, OpenExplorer, OpenSettings, ReconnectTerminal,
-    RemoveAgentSkill, RenameGroup, RenameTerminal, StartForward, StopForward, ToggleHostPanel,
-    ToggleToolSidebar,
+    NewHostInGroup, NewLocalTerminal, OpenExplorer, OpenSettings, OpenSftpFromTerminal,
+    ReconnectTerminal, RemoveAgentSkill, RenameGroup, RenameTerminal, StartForward, StopForward,
+    ToggleHostPanel, ToggleToolSidebar,
 };
 pub use shellrs::cli::{AgentKind, IntegrationPaths};
 pub use shellrs::connection::{
@@ -126,10 +126,14 @@ pub fn init_app(cx: &mut TestAppContext) {
 }
 
 /// Settings kept in memory, in Chinese: by default the interface follows the
-/// system, and CI's is English.
+/// system, and CI's is English. 关闭标签前确认 is off, so a test closes a
+/// tab in one step; `closing.rs` turns it on.
 pub fn settings_store() -> SettingsStore {
     let mut store = SettingsStore::in_memory();
-    store.update_unnotified(|settings| settings.language = InterfaceLanguage::SimplifiedChinese);
+    store.update_unnotified(|settings| {
+        settings.language = InterfaceLanguage::SimplifiedChinese;
+        settings.terminal_interaction.confirm_close = false;
+    });
     store
 }
 
@@ -262,4 +266,28 @@ pub fn in_frame<R>(
         .unwrap();
     cx.run_until_parked();
     result
+}
+
+/// Dispatch `action` from the workspace's focus, wherever the focus is, as
+/// a tab's menu does: what its item would do, without opening the menu.
+pub fn dispatch_from_workspace(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    action: impl gpui_kit::Action,
+) {
+    cx.update_window(handle.into(), |root, window, cx| {
+        window.render_frame(cx);
+        let workspace = root
+            .downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap();
+        let focus = gpui_kit::Focusable::focus_handle(workspace.read(cx), cx);
+        focus.dispatch_action(&action, window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 }

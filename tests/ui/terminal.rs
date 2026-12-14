@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use crate::support::*;
 use gpui_kit::test::ClickOptions;
 use shellrs::app::{
-    CopyTerminal, DuplicateTerminal, RecordTerminal, SelectAllTerminal, Shortcut,
-    StopRecordingTerminal,
+    CenterTab, CopyTerminal, DuplicateTerminal, PasteTerminal, RecordTerminal,
+    RestartLocalTerminal, SelectAllTerminal, Shortcut, ShowConnectionLog, StopRecordingTerminal,
 };
 use shellrs::terminal::ClickAction;
 
@@ -339,6 +339,43 @@ async fn function_keys_reach_the_program_unless_find_or_paste_take_them(cx: &mut
     assert_eq!(factory.written_text(), sent);
 }
 
+/// A paste briefly shows how many characters went in the status bar, so a
+/// password pasted into a prompt that doesn't echo (such as sudo) has
+/// feedback. Only the count shows, never the pasted text, and it fades.
+#[gpui_kit::test]
+async fn a_paste_shows_its_character_count_briefly(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::printing("\x1b[?2004h$ "));
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx).contains('$')
+    })
+    .await;
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("secret123".into()));
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        window.dispatch_action(Box::new(PasteTerminal), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x1b[200~secret123\x1b[201~"
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The status bar shows only the count, never the pasted text itself.
+        assert_eq!(window.find("status-note").label(), Some("已粘贴 9 个字符"));
+    })
+    .unwrap();
+    // The count fades after a few seconds.
+    cx.wait_for(handle.into(), Duration::from_secs(6), |window, _| {
+        window.try_find("status-note").is_none()
+    })
+    .await;
+}
+
 /// Files dropped on a local terminal paste their paths, as Terminal.app
 /// does (issue #181): each one word to the shell, with a space after each,
 /// as a paste, from which Claude Code reads an image. The terminal takes
@@ -534,9 +571,8 @@ async fn local_terminals_run_the_shell_the_settings_name(cx: &mut TestAppContext
     in_frame(cx, handle, |window, cx| {
         window.click(("local-terminal-tab", 1_u64), cx)
     });
-    in_frame(cx, handle, |window, cx| {
-        window.click(("restart-local-terminal-toolbar", 1_u64), cx)
-    });
+    // 重新启动, from the tab's menu.
+    dispatch_from_workspace(cx, handle, RestartLocalTerminal(LocalTerminalId(1)));
     in_frame(cx, handle, |window, cx| {
         window.click("new-local-terminal", cx)
     });
@@ -671,6 +707,81 @@ async fn local_terminal_start_failure_is_kept_with_a_chinese_error(cx: &mut Test
                 .contains("终端错误：测试启动失败")
         );
     });
+}
+
+/// Issue #212: what the server says before the login shows in the
+/// terminal, and 连接日志 tells each connection's steps, the next one's
+/// below.
+#[gpui_kit::test]
+async fn a_remote_terminal_shows_the_banner_and_logs_its_connections(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory {
+        behavior: FakeBehavior::Banner("# To authenticate, visit: https://login.tailscale.com/a/1"),
+        ..Default::default()
+    });
+    let (handle, workspace) =
+        open_workspace_with_remote_factory(cx, HostStore::seed(), factory.clone());
+    let id = RemoteTerminalId(INITIAL_WEB_TERMINAL);
+    let screen = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let panel = workspace.read(cx).remote_terminal(id).unwrap().clone();
+            panel.read(cx).terminal().read(cx).screen_text(cx)
+        })
+    };
+    // The tab hears of the shell on a timer, after the screen shows it.
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        matches!(
+            remote_lifecycle(&workspace, id, cx),
+            TerminalLifecycle::Running
+        )
+    })
+    .await;
+    let shown = screen(cx);
+    assert!(
+        shown.starts_with("# To authenticate, visit: https://login.tailscale.com/a/1\n"),
+        "{shown}"
+    );
+
+    dispatch_from_workspace(cx, handle, ShowConnectionLog(CenterTab::Terminal(id)));
+    let log = |cx: &mut TestAppContext| -> Vec<String> {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text = window.find("connection-log").label().unwrap().to_owned();
+            // Without the time each line starts with.
+            text.lines()
+                .map(|line| line.get(14..).unwrap_or("").to_owned())
+                .collect()
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        log(cx),
+        [
+            "开始连接",
+            "正在连接 10.0.1.11:22",
+            "服务器的横幅消息：",
+            "    # To authenticate, visit: https://login.tailscale.com/a/1",
+            "登录成功",
+            "终端已打开",
+        ]
+    );
+    // It follows the tab: connected again, the dialog shows it below.
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            let panel = workspace.remote_terminal(id).unwrap().clone();
+            panel.update(cx, |panel, cx| panel.disconnect(cx));
+        })
+    });
+    dispatch_from_workspace(cx, handle, ReconnectTerminal(id));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window
+            .find("connection-log")
+            .label()
+            .is_some_and(|text| text.matches("终端已打开").count() == 2)
+    })
+    .await;
+    let lines = log(cx);
+    assert_eq!(lines[6..9], ["已断开连接", "", "重新连接"], "{lines:?}");
 }
 
 #[gpui_kit::test]
@@ -844,12 +955,46 @@ async fn copy_on_select_puts_what_the_mouse_selects_on_the_clipboard(cx: &mut Te
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("原剪贴板".into())
         );
+        // Nothing copied, nothing told.
+        assert!(window.try_find("status-note").is_none());
         window.drag(from, to, cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("run:1$ alpha.txt 会议纪要.md".into())
         );
     });
+    // Selecting is copying, and the status bar tells so.
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("status-note").label(), Some("已复制 24 个字符"));
+    });
+}
+
+/// Copying from a terminal briefly tells in the status bar how many
+/// characters went to the clipboard, as a paste does; line breaks don't
+/// count. Selecting alone copies nothing and tells nothing.
+#[gpui_kit::test]
+async fn a_copy_shows_its_character_count_briefly(cx: &mut TestAppContext) {
+    let (handle, _, _) = terminal_printing(cx, "第 1 行\r\n", "第 1 行").await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(SelectAllTerminal), cx)
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("status-note").is_none())
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(CopyTerminal), cx)
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("run:1$ alpha.txt 会议纪要.md\n第 1 行".into())
+    );
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("status-note").label(), Some("已复制 29 个字符"));
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(6), |window, _| {
+        window.try_find("status-note").is_none()
+    })
+    .await;
 }
 
 /// 全选 takes the scrollback too, without the blank lines below the text.
@@ -930,6 +1075,40 @@ async fn a_remote_terminals_menu_copies_the_host_address_and_id(cx: &mut TestApp
 
     assert_eq!(pick(cx, 1).as_deref(), Some("10.0.1.12"));
     assert_eq!(pick(cx, 2), Some(public_id));
+}
+
+/// A remote terminal tab's menu copies the host's ID right after its
+/// address, as the terminal's own menu does.
+#[gpui_kit::test]
+async fn a_remote_terminal_tabs_menu_copies_the_host_id_after_the_address(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let public_id = workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        store.host(HostId(WEB_01)).unwrap().public_id.to_string()
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.right_click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let labels: Vec<_> = (0..)
+            .map_while(|item: usize| {
+                popup
+                    .try_find(item)
+                    .map(|item| item.label().map(str::to_owned))
+            })
+            .collect();
+        let ip = labels
+            .iter()
+            .position(|label| label.as_deref() == Some("复制 IP"))
+            .expect("the menu copies the address");
+        assert_eq!(labels[ip + 1].as_deref(), Some("复制 ID"));
+        popup.click(ip + 1, cx);
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(public_id)
+    );
 }
 
 #[gpui_kit::test]

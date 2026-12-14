@@ -489,6 +489,10 @@ explorer.queue.clear_finished:
   zh-CN: 清除已完成
   en: Clear finished
   ja: 完了した項目をクリア
+explorer.queue.after_shell:
+  zh-CN: 终端已退出，传输完成后断开连接。
+  en: The terminal exited. Disconnects when the transfers finish.
+  ja: ターミナルが終了しました。転送が終わると切断します。
 explorer.queue.column.operation:
   zh-CN: 操作
   en: Direction
@@ -595,6 +599,14 @@ explorer.queue.status.removed:
   zh-CN: 已移出
   en: Removed
   ja: キューから削除済み
+explorer.queue.status.not_started_short:
+  zh-CN: 无法开始
+  en: Couldn’t start
+  ja: 開始できませんでした
+explorer.queue.remaining:
+  zh-CN: 剩余 %{time}
+  en: "%{time} left"
+  ja: 残り %{time}
 explorer.transfer_indicator.transferring:
   zh-CN: 正在传输
   en: Transferring
@@ -654,10 +666,6 @@ explorer.choose_upload:
   en: Upload
   ja: アップロード
 
-explorer.tab.open_sftp_tip:
-  zh-CN: 打开 SFTP 文件浏览
-  en: Browse files over SFTP
-  ja: SFTP でファイルを参照
 explorer.tab.rename:
   zh-CN: 重命名标签…
   en: Rename tab…
@@ -674,6 +682,10 @@ explorer.tab.copy_host_name:
   zh-CN: 复制主机名
   en: Copy hostname
   ja: ホスト名をコピー
+explorer.tab.copy_id:
+  zh-CN: 复制 ID
+  en: Copy ID
+  ja: ID をコピー
 explorer.tab.reveal_host:
   zh-CN: 在主机列表中定位
   en: Show in host list
@@ -741,6 +753,66 @@ explorer.new.label:
   zh-CN: 名称
   en: Name
   ja: 名前
+explorer.link.title:
+  zh-CN: 新建符号链接
+  en: New symbolic link
+  ja: 新しいシンボリックリンク
+explorer.link.target:
+  zh-CN: 链接到
+  en: Points to
+  ja: リンク先
+explorer.link.target_description:
+  zh-CN: 绝对路径，或相对于链接所在文件夹的路径；目标可以不存在。
+  en: An absolute path, or one relative to the link’s folder. It doesn’t have to exist.
+  ja: 絶対パス、またはリンクのあるフォルダーからの相対パスです。存在しなくてもかまいません。
+explorer.terminal.open_failed:
+  zh-CN: 无法在终端中打开：%{error}
+  en: "Couldn’t open in the terminal: %{error}"
+  ja: ターミナルで開けませんでした：%{error}
+explorer.terminal.insert_failed:
+  zh-CN: 无法插入路径：%{error}
+  en: "Couldn’t insert the path: %{error}"
+  ja: パスを挿入できませんでした：%{error}
+explorer.link.resolve_failed:
+  zh-CN: 无法转到链接目标
+  en: Couldn’t go to the link target
+  ja: リンク先へ移動できませんでした
+explorer.link.target_empty:
+  zh-CN: 链接到的位置不能为空
+  en: Enter where the link points to
+  ja: リンク先を入力してください
+explorer.move.title_one:
+  zh-CN: 移动「%{name}」
+  en: Move “%{name}”
+  ja: 「%{name}」を移動
+explorer.move.title_several.other:
+  zh-CN: 移动 %{count} 个项目
+  en: Move %{count} items
+  ja: "%{count} 個の項目を移動"
+explorer.move.label:
+  zh-CN: 目标文件夹
+  en: Folder
+  ja: 移動先のフォルダー
+explorer.move.description:
+  zh-CN: 服务器上的文件夹：相对路径从当前文件夹算起，~ 是主目录。同名的项目不会被替换。
+  en: A folder on the server. A relative path starts at this folder, and ~ is the home folder. Items with the same name aren’t replaced.
+  ja: サーバー上のフォルダーです。相対パスは現在のフォルダーから、~ はホームフォルダーです。同じ名前の項目は置き換えられません。
+explorer.move.commit:
+  zh-CN: 移动
+  en: Move
+  ja: 移動
+explorer.move.empty:
+  zh-CN: 目标文件夹不能为空
+  en: Enter a folder
+  ja: 移動先のフォルダーを入力してください
+explorer.move.same_folder:
+  zh-CN: 已经在这个文件夹里
+  en: Already in this folder
+  ja: すでにこのフォルダーにあります
+explorer.move.into_itself:
+  zh-CN: 不能把「%{name}」移动到它自己里面
+  en: “%{name}” can’t be moved into itself
+  ja: 「%{name}」をそれ自身の中に移動することはできません
 
 explorer.file.connection_lost:
   zh-CN: SFTP 连接已断开
@@ -766,6 +838,10 @@ explorer.open_with.program_failed:
   zh-CN: 程序没能打开这个文件。
   en: The app couldn’t open the file.
   ja: アプリでこのファイルを開けませんでした。
+explorer.open_with.copy_folder_failed:
+  zh-CN: "无法在“%{folder}”里存放副本：%{error}"
+  en: "Couldn’t put a copy in “%{folder}”: %{error}"
+  ja: "「%{folder}」にコピーを置けませんでした：%{error}"
 explorer.open_with.waiting:
   zh-CN: "“%{name}”已保存，重新连接后上传到服务器。"
   en: "“%{name}” was saved. It’s uploaded to the server when you reconnect."
@@ -937,6 +1013,30 @@ explorer.command.copy_path:
   zh-CN: 复制路径
   en: Copy path
   ja: パスをコピー
+explorer.command.copy_name:
+  zh-CN: 复制名称
+  en: Copy name
+  ja: 名前をコピー
+explorer.command.open_in_new_terminal:
+  zh-CN: 在新终端中打开
+  en: Open in new terminal
+  ja: 新しいターミナルで開く
+explorer.command.open_in_terminal:
+  zh-CN: 在终端中打开
+  en: Open in terminal
+  ja: ターミナルで開く
+explorer.command.insert_paths:
+  zh-CN: 插入路径
+  en: Insert path
+  ja: パスを挿入
+explorer.command.go_to_link_target:
+  zh-CN: 转到链接目标
+  en: Go to link target
+  ja: リンク先へ移動
+explorer.command.move_to:
+  zh-CN: 移动到…
+  en: Move to…
+  ja: 移動…
 explorer.command.go:
   zh-CN: 前往
   en: Go to
@@ -961,6 +1061,10 @@ explorer.command.new_file:
   zh-CN: 文件…
   en: File…
   ja: ファイル…
+explorer.command.new_link:
+  zh-CN: 符号链接…
+  en: Symbolic link…
+  ja: シンボリックリンク…
 
 explorer.operation.delete_failed:
   zh-CN: 删除失败
@@ -978,6 +1082,14 @@ explorer.operation.permissions_failed:
   zh-CN: 修改权限失败
   en: Couldn’t change permissions
   ja: パーミッションを変更できませんでした
+explorer.operation.properties_failed:
+  zh-CN: 修改属性失败
+  en: Couldn’t change properties
+  ja: プロパティを変更できませんでした
+explorer.operation.move_failed:
+  zh-CN: 移动失败
+  en: Couldn’t move
+  ja: 移動できませんでした
 
 explorer.properties.title_one:
   zh-CN: 「%{name}」的属性
@@ -1057,6 +1169,46 @@ explorer.properties.dir_x:
   zh-CN: 为目录添加执行权限（X）
   en: Add execute permission to folders (X)
   ja: フォルダーに実行権限を追加（X）
+explorer.properties.owners_here:
+  zh-CN: 这个文件夹里的所有者
+  en: Owners in this folder
+  ja: このフォルダーの所有者
+explorer.properties.groups_here:
+  zh-CN: 这个文件夹里的组
+  en: Groups in this folder
+  ja: このフォルダーのグループ
+explorer.properties.id_note:
+  zh-CN: 填名称或数字 ID，名称只认这个文件夹里出现过的。通常只有 root 能更改所有者，其他用户只能把组改成自己所在的组。
+  en: Type a name or a numeric ID. Only names that appear in this folder are known. Usually only root can change the owner, and other users can only change the group to one they belong to.
+  ja: 名前または数値の ID を入力します。名前はこのフォルダーに表示されているものだけが使えます。通常、所有者を変更できるのは root だけで、ほかのユーザーはグループを自分が属するグループにしか変更できません。
+explorer.properties.unknown_id:
+  zh-CN: 「%{name}」没有出现在这个文件夹里，查不到它的 ID。请填写数字 ID。
+  en: “%{name}” doesn’t appear in this folder, so its ID isn’t known. Type its numeric ID instead.
+  ja: 「%{name}」はこのフォルダーに表示されていないため、ID がわかりません。数値の ID を入力してください。
+explorer.properties.confirm_title_one:
+  zh-CN: 更改「%{name}」及其中的全部项目？
+  en: Change “%{name}” and everything in it?
+  ja: 「%{name}」とその中のすべての項目を変更しますか？
+explorer.properties.confirm_title_several.other:
+  zh-CN: 更改 %{count} 个项目及其中的全部项目？
+  en: Change %{count} items and everything in them?
+  ja: "%{count} 個の項目とその中のすべての項目を変更しますか？"
+explorer.properties.confirm_owner:
+  zh-CN: 其中全部文件和文件夹的所有者都会改为「%{owner}」，不能撤销。所有者改错了，服务和用户可能就打不开自己的文件。
+  en: Every file and folder inside will be owned by “%{owner}”. This can’t be undone, and a wrong owner can lock services and users out of their own files.
+  ja: 中にあるすべてのファイルとフォルダーの所有者が「%{owner}」になります。元に戻すことはできません。所有者を誤ると、サービスやユーザーが自分のファイルを開けなくなることがあります。
+explorer.properties.confirm_group:
+  zh-CN: 其中全部文件和文件夹的组都会改为「%{group}」，不能撤销。组改错了，服务和用户可能就打不开自己的文件。
+  en: Every file and folder inside will belong to the group “%{group}”. This can’t be undone, and a wrong group can lock services and users out of their own files.
+  ja: 中にあるすべてのファイルとフォルダーのグループが「%{group}」になります。元に戻すことはできません。グループを誤ると、サービスやユーザーが自分のファイルを開けなくなることがあります。
+explorer.properties.confirm_owner_and_group:
+  zh-CN: 其中全部文件和文件夹的所有者都会改为「%{owner}」、组改为「%{group}」，不能撤销。改错了，服务和用户可能就打不开自己的文件。
+  en: Every file and folder inside will be owned by “%{owner}” and belong to the group “%{group}”. This can’t be undone, and a wrong owner can lock services and users out of their own files.
+  ja: 中にあるすべてのファイルとフォルダーの所有者が「%{owner}」、グループが「%{group}」になります。元に戻すことはできません。誤ると、サービスやユーザーが自分のファイルを開けなくなることがあります。
+explorer.properties.confirm_change:
+  zh-CN: 更改
+  en: Change
+  ja: 変更
 
 explorer.find.window_title:
   zh-CN: 查找文件 – %{host}

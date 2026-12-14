@@ -8,14 +8,14 @@ use gpui_kit::*;
 use crate::app::CatalogIcon;
 use crate::explorer::ExplorerStatus;
 use crate::host::{ConnectionState, Host};
-use crate::i18n::t;
+use crate::i18n::{t, tn};
 use crate::settings::CompactMode;
 use crate::terminal::{TerminalLifecycle, TerminalStatus};
 
-/// The active connection/process state on the left and terminal facts on the
-/// right, ending in the size of the terminal in front, local or remote. With
-/// no terminal in front there is no size to show.
-#[derive(IntoElement)]
+/// What the active tab contributes to the status bar: the connection/process
+/// state on the left and terminal facts on the right, ending in the size of
+/// the terminal in front, local or remote. With no terminal in front there is
+/// no size to show.
 pub enum WorkspaceStatus {
     /// The remote terminal in front: its host as it took it, its own
     /// connection, and its state and size. The start page and the
@@ -58,7 +58,52 @@ fn connection_text(state: ConnectionState, name: &str) -> SharedString {
     }
 }
 
-impl RenderOnce for WorkspaceStatus {
+/// A note on the left of the status bar, after the connection: what an
+/// action just did, shown by [`super::Workspace::show_status_note`]. Kept as
+/// what happened rather than as text, so it reads in the language of the
+/// moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusNote {
+    /// Characters pasted into a terminal: a password pasted into a prompt
+    /// that doesn't echo has no other sign that it went in (PR #214). Only
+    /// the count, never the text.
+    Pasted(usize),
+    /// Characters copied from a terminal to the clipboard.
+    Copied(usize),
+}
+
+impl StatusNote {
+    fn label(self) -> SharedString {
+        match self {
+            StatusNote::Pasted(count) => tn!("workspace.status.pasted", count),
+            StatusNote::Copied(count) => tn!("workspace.status.copied", count),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        Icon::new(match self {
+            StatusNote::Pasted(_) => CatalogIcon::ClipboardPaste,
+            StatusNote::Copied(_) => CatalogIcon::ClipboardCopy,
+        })
+    }
+}
+
+/// The window's status bar: the active tab's connection and terminal facts,
+/// and the note of what an action just did, on the left, where it doesn't
+/// cover the terminal.
+#[derive(IntoElement)]
+pub struct WorkspaceStatusBar {
+    status: WorkspaceStatus,
+    note: Option<StatusNote>,
+}
+
+impl WorkspaceStatusBar {
+    pub fn new(status: WorkspaceStatus, note: Option<StatusNote>) -> Self {
+        Self { status, note }
+    }
+}
+
+impl RenderOnce for WorkspaceStatusBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         // Red when something is wrong: a dropped connection, or an SFTP
@@ -72,7 +117,7 @@ impl RenderOnce for WorkspaceStatus {
             Icon,
             Option<String>,
             Option<TerminalStatus>,
-        ) = match self {
+        ) = match self.status {
             WorkspaceStatus::Editor {
                 remote,
                 cursor,
@@ -196,6 +241,16 @@ impl RenderOnce for WorkspaceStatus {
             )
             .when_some(address, |bar, address| {
                 bar.left(Separator::vertical()).left(address)
+            })
+            .when_some(self.note, |bar, note| {
+                let label = note.label();
+                bar.left(Separator::vertical()).left(
+                    div()
+                        .id("status-note")
+                        .test_support()
+                        .aria_label(label.clone())
+                        .child(h_flex().gap_1().child(note.icon().small()).child(label)),
+                )
             })
             .map(|bar| match editor {
                 Some((cursor, format)) => bar

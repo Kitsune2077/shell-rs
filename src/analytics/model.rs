@@ -69,6 +69,11 @@ pub enum Counter {
     /// `sz`), files dropped on one included.
     ZmodemUpload,
     ZmodemDownload,
+    /// Transfers started from a terminal's 传输文件 menu (issue #108).
+    XmodemUpload,
+    XmodemDownload,
+    YmodemUpload,
+    YmodemDownload,
     /// A file opened in the editor.
     EditorLocal,
     EditorRemote,
@@ -130,6 +135,7 @@ pub enum Counter {
     ImportSecureCrt,
     /// Hosts imported from a JumpServer bastion host, once per import.
     ImportJumpServer,
+    ImportElecterm,
     /// Hosts exported as an SSH config, once per export.
     ExportSshConfig,
     /// A project's terminal opened from 项目 (not the ones a launch
@@ -138,7 +144,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    pub const ALL: [Counter; 70] = [
+    pub const ALL: [Counter; 75] = [
         Self::Ssh,
         Self::SshJump,
         Self::SshProxy,
@@ -161,6 +167,10 @@ impl Counter {
         Self::Download,
         Self::ZmodemUpload,
         Self::ZmodemDownload,
+        Self::XmodemUpload,
+        Self::XmodemDownload,
+        Self::YmodemUpload,
+        Self::YmodemDownload,
         Self::EditorLocal,
         Self::EditorRemote,
         Self::PreviewImage,
@@ -207,6 +217,7 @@ impl Counter {
         Self::ImportMobaXterm,
         Self::ImportSecureCrt,
         Self::ImportJumpServer,
+        Self::ImportElecterm,
         Self::ExportSshConfig,
         Self::ProjectTerminal,
     ];
@@ -235,6 +246,10 @@ impl Counter {
             Self::Download => "download",
             Self::ZmodemUpload => "zmodem_upload",
             Self::ZmodemDownload => "zmodem_download",
+            Self::XmodemUpload => "xmodem_upload",
+            Self::XmodemDownload => "xmodem_download",
+            Self::YmodemUpload => "ymodem_upload",
+            Self::YmodemDownload => "ymodem_download",
             Self::EditorLocal => "editor_local",
             Self::EditorRemote => "editor_remote",
             Self::PreviewImage => "preview_image",
@@ -281,6 +296,7 @@ impl Counter {
             Self::ImportMobaXterm => "import_mobaxterm",
             Self::ImportSecureCrt => "import_securecrt",
             Self::ImportJumpServer => "import_jumpserver",
+            Self::ImportElecterm => "import_electerm",
             Self::ExportSshConfig => "export_ssh_config",
             Self::ProjectTerminal => "project_terminal",
         }

@@ -121,6 +121,18 @@ settings.appearance.compact_mode_keywords:
   zh-CN: 紧凑,密度,间距,空间,标题栏,状态栏
   en: compact,density,spacing,space,titlebar,statusbar
   ja: コンパクト,密度,余白,スペース,タイトルバー,ステータスバー
+settings.appearance.system_title_bar:
+  zh-CN: 使用系统标题栏
+  en: Use system title bar
+  ja: システムのタイトルバーを使用
+settings.appearance.system_title_bar_description:
+  zh-CN: 标题栏和窗口按钮由桌面环境提供，ShellRS 的按钮移到下面一行。窗口在你的桌面上显示或拖动不正常时打开。
+  en: The desktop draws the title bar and window buttons, and ShellRS’s buttons move to a row below. Turn this on if the window looks or moves wrong on your desktop.
+  ja: タイトルバーとウィンドウボタンをデスクトップ環境が表示し、ShellRS のボタンはその下の行に移ります。お使いのデスクトップでウィンドウの表示や移動がおかしいときにオンにします。
+settings.appearance.system_title_bar_keywords:
+  zh-CN: 系统,标题栏,窗口,边框,装饰,窗口按钮,CSD
+  en: system,titlebar,title bar,window,frame,border,decorations,buttons,CSD
+  ja: システム,タイトルバー,ウィンドウ,枠,装飾,ウィンドウボタン,CSD
 settings.appearance.theme:
   zh-CN: 主题
   en: Theme
@@ -275,6 +287,14 @@ settings.interaction.cursor_blinking:
   zh-CN: 光标闪烁
   en: Cursor blinking
   ja: カーソルの点滅
+settings.interaction.confirm_close:
+  zh-CN: 关闭标签前确认
+  en: Confirm before closing tabs
+  ja: タブを閉じる前に確認
+settings.interaction.confirm_close_description:
+  zh-CN: 关闭终端和 SFTP 标签前先确认。正在传输或有没保存的文件时总会询问。
+  en: Ask before closing terminal and SFTP tabs. Running transfers and unsaved files are always asked about.
+  ja: ターミナルと SFTP のタブを閉じる前に確認します。転送中のときや、保存していないファイルがあるときは常に確認します。
 settings.cursor_style.block:
   zh-CN: 方块
   en: Block
@@ -293,9 +313,9 @@ settings.sidebar_tools.title:
   en: Sidebar tools
   ja: サイドバーのツール
 settings.sidebar_tools.description:
-  zh-CN: 点击图标，或把它拖到另一排，即可显示或隐藏。主机系统用不了的工具不显示，例如 Windows 主机上的系统监控；外部调用打开的连接只显示命令片段和 AI 助手；本地终端旁只有命令片段、项目和文件。
-  en: Click an icon, or drag it to the other row, to show or hide it. A tool the host’s system can’t run doesn’t appear, such as Monitor on a Windows host; an external connection shows only Snippets and the AI assistant, and local terminals have only Snippets, Projects and Files.
-  ja: アイコンをクリックするか、もう一方の欄にドラッグすると、表示・非表示を切り替えられます。ホストのシステムで使えないツール（Windows ホストの「システム監視」など）は表示されません。外部接続では「スニペット」と「AI アシスタント」だけが、ローカルターミナルの横には「スニペット」「プロジェクト」「ファイル」だけが表示されます。
+  zh-CN: 点击图标，或把它拖到另一排，即可显示或隐藏。把图标拖到另一个图标的前后可调整顺序，远程终端旁的右侧栏按这个顺序排列。主机系统用不了的工具不显示，例如 Windows 主机上的系统监控；外部调用打开的连接只显示命令片段和 AI 助手；本地终端旁只有命令片段、项目和文件，顺序固定。
+  en: Click an icon, or drag it to the other row, to show or hide it. Drag it before or after another icon to reorder them; the sidebar beside remote terminals follows that order. A tool the host’s system can’t run doesn’t appear, such as Monitor on a Windows host; an external connection shows only Snippets and the AI assistant, and local terminals always have Snippets, Projects and Files, in that order.
+  ja: アイコンをクリックするか、もう一方の欄にドラッグすると、表示・非表示を切り替えられます。ほかのアイコンの前後にドラッグすると順序を変えられ、リモートターミナルの横の右サイドバーはその順序で表示します。ホストのシステムで使えないツール（Windows ホストの「システム監視」など）は表示されません。外部接続では「スニペット」と「AI アシスタント」だけが、ローカルターミナルの横には「スニペット」「プロジェクト」「ファイル」だけがこの順序で表示されます。
 settings.sidebar_tools.reset:
   zh-CN: 恢复默认
   en: Restore defaults
@@ -316,6 +336,10 @@ settings.sidebar_tools.hidden_empty:
   zh-CN: 不用的工具可以拖到这里，或点一下它的图标。
   en: Drag a tool you don’t use here, or click its icon.
   ja: 使わないツールは、ここにドラッグするか、アイコンをクリックしてください。
+settings.sidebar_tools.drag:
+  zh-CN: 拖到另一个图标的前后可调整顺序，远程终端旁的右侧栏按这个顺序显示
+  en: Drag it before or after another icon to reorder them; the sidebar beside remote terminals follows that order
+  ja: ほかのアイコンの前後にドラッグすると順序を変えられます。リモートターミナルの横の右サイドバーはその順序で表示します
 settings.sidebar_tools.click_to_hide:
   zh-CN: 点击或拖到「不显示」即可隐藏
   en: Click, or drag to “Not shown”, to hide it
@@ -377,9 +401,9 @@ settings.sidebar_tools.projects:
   en: Beside local terminals, groups to keep local terminals in. Those open when you quit come back in their folders next launch.
   ja: ローカルターミナルの横に表示されるグループです。ローカルターミナルをグループに分けて保存し、終了時に開いていたものは次回起動時に元のフォルダーで開き直します。
 settings.sidebar_tools.keywords:
-  zh-CN: 侧栏,右侧栏,工具,显示,隐藏,显卡,GPU,NPU,项目
-  en: sidebar,tools,show,hide,GPU,NPU,projects
-  ja: サイドバー,右サイドバー,ツール,表示,非表示,グラフィックカード,GPU,NPU,プロジェクト
+  zh-CN: 侧栏,右侧栏,工具,显示,隐藏,顺序,排序,显卡,GPU,NPU,项目
+  en: sidebar,tools,show,hide,order,reorder,GPU,NPU,projects
+  ja: サイドバー,右サイドバー,ツール,表示,非表示,順序,並べ替え,グラフィックカード,GPU,NPU,プロジェクト
 
 settings.notifications.title:
   zh-CN: 通知
@@ -475,6 +499,34 @@ settings.sftp.parallel_keywords:
   zh-CN: 同时,并发,并行,上传,下载,队列,速度
   en: concurrent,parallel,simultaneous,upload,download,queue,speed
   ja: 同時,並行,並列,アップロード,ダウンロード,キュー,速度
+settings.sftp.local_folder:
+  zh-CN: 本地目录
+  en: Local folder
+  ja: ローカルフォルダー
+settings.local_folder.title:
+  zh-CN: 默认打开目录
+  en: Default folder
+  ja: 既定で開くフォルダー
+settings.local_folder.description:
+  zh-CN: 新开的 SFTP 标签，本地一侧从这个目录开始。留空或目录打不开时从主目录开始。
+  en: Where the local side of a new SFTP tab opens. It opens in your home folder if this is empty or the folder can’t be opened.
+  ja: 新しい SFTP タブのローカル側で最初に開くフォルダーです。空欄のとき、またはフォルダーを開けないときは、ホームフォルダーを開きます。
+settings.local_folder.placeholder:
+  zh-CN: 主目录
+  en: Home folder
+  ja: ホームフォルダー
+settings.local_folder.browse:
+  zh-CN: 选择目录…
+  en: Choose folder…
+  ja: フォルダーを選択…
+settings.local_folder.browse_prompt:
+  zh-CN: 选择默认打开目录
+  en: Choose the default folder
+  ja: 既定で開くフォルダーを選択
+settings.local_folder.keywords:
+  zh-CN: 本地,本机,目录,文件夹,默认目录,起始目录,初始目录,主目录
+  en: local,this computer,folder,directory,default folder,initial folder,start folder,home
+  ja: ローカル,このコンピューター,フォルダー,ディレクトリ,既定のフォルダー,初期フォルダー,ホーム
 settings.sftp.open_files:
   zh-CN: 打开文件
   en: Opening files
@@ -503,6 +555,26 @@ settings.external_editor.keywords:
   zh-CN: 外部编辑器,编辑器,打开方式,默认程序,VS Code,Notepad++,Sublime
   en: external editor,editor,open with,default app,VS Code,Notepad++,Sublime
   ja: 外部エディター,エディター,プログラムから開く,既定のアプリ,VS Code,Notepad++,Sublime
+settings.temporary_folder.title:
+  zh-CN: 临时文件夹
+  en: Temporary folder
+  ja: 一時フォルダー
+settings.temporary_folder.description:
+  zh-CN: 用默认程序或外部编辑器打开远程文件时，副本放在这个文件夹里的「ShellRS-open-…」文件夹中，关闭标签或终端后删除。留空时用系统的临时文件夹。
+  en: When you open a remote file with the default app or the external editor, its copy goes in a “ShellRS-open-…” folder inside this one, and is deleted when you close the tab or terminal. Leave it empty to use the system’s temporary folder.
+  ja: リモートファイルを既定のアプリや外部エディターで開くとき、コピーをこのフォルダー内の「ShellRS-open-…」フォルダーに置き、タブやターミナルを閉じると削除します。空欄のときは、システムの一時フォルダーを使います。
+settings.temporary_folder.placeholder:
+  zh-CN: 系统临时文件夹
+  en: System temporary folder
+  ja: システムの一時フォルダー
+settings.temporary_folder.browse_prompt:
+  zh-CN: 选择临时文件夹
+  en: Choose the temporary folder
+  ja: 一時フォルダーを選択
+settings.temporary_folder.keywords:
+  zh-CN: 临时文件夹,临时目录,临时文件,缓存,副本,外部编辑器,默认程序,temp
+  en: temporary folder,temp,temporary files,cache,copy,external editor,default app
+  ja: 一時フォルダー,テンポラリ,一時ファイル,キャッシュ,コピー,外部エディター,既定のアプリ,temp
 settings.sftp.file_sidebar:
   zh-CN: 文件侧栏
   en: Files sidebar
@@ -645,6 +717,34 @@ settings.window.confirm_quit_description:
   zh-CN: 有打开的标签时，退出前先确认。没保存的文件总会询问。
   en: Ask before quitting while any tab is open. Unsaved files are always asked about.
   ja: 開いているタブがあるときは、終了する前に確認します。保存していないファイルがあるときは常に確認します。
+settings.network.title:
+  zh-CN: 网络
+  en: Network
+  ja: ネットワーク
+settings.network.proxy:
+  zh-CN: 代理
+  en: Proxy
+  ja: プロキシ
+settings.network.proxy_description:
+  zh-CN: 用于检查更新、云同步、AI 助手等 ShellRS 自己的网络请求，不影响主机连接。
+  en: For ShellRS’s own requests, such as update checks, sync and the AI assistant. Connections to hosts aren’t affected.
+  ja: アップデートの確認、クラウド同期、AI アシスタントなど、ShellRS 自身の通信に使います。ホストへの接続には影響しません。
+settings.network.proxy.system:
+  zh-CN: 跟随系统
+  en: System
+  ja: システムに合わせる
+settings.network.proxy.off:
+  zh-CN: 不使用代理
+  en: No proxy
+  ja: プロキシを使用しない
+settings.network.proxy.manual:
+  zh-CN: 手动设置
+  en: Manual
+  ja: 手動設定
+settings.network.edit:
+  zh-CN: 编辑…
+  en: Edit…
+  ja: 編集…
 settings.window.close_to_tray:
   zh-CN: 关闭窗口时最小化到托盘
   en: Minimize to tray on close

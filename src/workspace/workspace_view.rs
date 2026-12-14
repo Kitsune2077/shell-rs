@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -23,16 +23,17 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::closing::Ask;
 use super::editors::describe_files;
 use super::front::follow_focus;
 use super::legacy::LegacyTab;
 use crate::analytics::{Analytics, AnalyticsServices, Counter};
 use crate::app::ExplorerDispatch as _;
 use crate::app::{
-    CenterTab, ClearTerminal, CloseActiveTab, CloseEditor, CloseExplorer, CloseLocalTerminal,
-    CloseSettings, CloseTabs, CloseTerminal, CollapseAllGroups, ConnectGroup, ConnectHost,
-    CopyAgentSkill, CopyHostAddress, CopyHostId, CopyTerminal, DeleteGroup, DeleteHost,
-    DisconnectTerminal, DismissTerminalFind, DuplicateFrontTerminal, DuplicateHost,
+    CenterTab, ClearTerminal, CloseActiveTab, CloseEndedTerminal, CloseExplorer,
+    CloseLocalTerminal, CloseSettings, CloseTabs, CloseTerminal, CollapseAllGroups, ConnectGroup,
+    ConnectHost, CopyAgentSkill, CopyHostAddress, CopyHostId, CopyTerminal, DeleteGroup,
+    DeleteHost, DisconnectTerminal, DismissTerminalFind, DuplicateFrontTerminal, DuplicateHost,
     DuplicateTerminal, EditHost, ExpandAllGroups, ExplorerAction, ExplorerCommand,
     ExplorerShortcut, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal,
     InstallAgentSkill, InstallCliCommand, MaximizeWindow, MoveHostNode, NewChildGroup, NewGroup,
@@ -68,14 +69,14 @@ use crate::host::{
 use crate::i18n::t;
 use crate::promotion::{PromotionServices, Promotions};
 use crate::settings::{
-    Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
-    SettingsStoreEvent, WindowSettings,
+    Appearance, DEFAULT_INTERFACE_FONT_SIZE, InterfaceSettings, SettingsPanel, SettingsPanelEvent,
+    SettingsStore, SettingsStoreEvent, WindowSettings,
 };
 use crate::sftp::{
     SftpRoute, SharedLocalDirectoryProvider, SharedSftpTransportProvider, SshSftpTransportProvider,
     SystemLocalDirectoryProvider, TransferDirection,
 };
-use crate::shared::{commit_footer, confirm_danger, open_rename_tab_dialog};
+use crate::shared::{TabStrip, commit_footer, confirm_danger, open_rename_tab_dialog};
 use crate::ssh::{
     authentication_fields, authentication_instructions, authentication_title,
     unknown_host_description,
@@ -86,7 +87,8 @@ use crate::terminal::{
     LocalTerminalId, LocalTerminalPanel, LocalTerminalPanelEvent, RemoteTerminalId, SavedName,
     SearchDirection, SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
     SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
-    SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
+    SharedTerminalTransportFactory, TerminalCopy, TerminalInput, TerminalInputEvent, TerminalPanel,
+    TerminalPanelEvent, TerminalView, character_count,
 };
 use crate::update::{UpdateServices, Updater, UpdaterEvent};
 
@@ -97,7 +99,7 @@ use super::{
     recent_hosts::RecentHosts,
     sidebar::{Sidebar, SidebarMode},
     sidebar_widths::opening_widths,
-    status_bar::WorkspaceStatus,
+    status_bar::{StatusNote, WorkspaceStatus, WorkspaceStatusBar},
     title_bar::render_title_bar,
     tool_sidebar::{ToolSidebar, render_tool_switch},
     tools::set_right_dock_open,
@@ -108,6 +110,9 @@ const DOCK_ID: &str = "shellrs-dock";
 const DOCK_VERSION: usize = 1;
 /// How far the zoom keys move 界面字号 a press, in pixels.
 const INTERFACE_ZOOM_STEP: f32 = 2.;
+/// How long a note in the status bar stays when it only tells what just
+/// happened, such as how many characters a paste or a copy took.
+const STATUS_NOTE_DURATION: Duration = Duration::from_secs(3);
 /// Show a notification from code that runs while the window is still being
 /// built: loading what is on disk, starting the services.
 ///
@@ -122,21 +127,25 @@ pub fn notify_once_open(notification: Notification, window: &mut Window, cx: &mu
 
 /// Window options for the main workspace window: where it was last, as much
 /// of it as 设置 › 应用 › 窗口 remembers, with macOS's window buttons where
-/// the title bar of 紧凑模式 (`compact`) or not has them from the first frame.
+/// the title bar of 紧凑模式 or not has them from the first frame, and on
+/// Linux the frame 使用系统标题栏 asks for.
 pub fn window_options(
     saved: Option<&WindowState>,
     settings: WindowSettings,
-    compact: bool,
+    interface: InterfaceSettings,
     cx: &mut App,
 ) -> WindowOptions {
     let (window_bounds, display_id) = window_placement(saved, settings, cx);
     let mut options = TitleBar::window_options();
     if let Some(titlebar) = &mut options.titlebar {
-        titlebar.traffic_light_position = Some(super::title_bar::traffic_light_position(compact));
+        titlebar.traffic_light_position = Some(super::title_bar::traffic_light_position(
+            interface.compact_mode,
+        ));
     }
     WindowOptions {
         window_bounds: Some(window_bounds),
         display_id,
+        window_decorations: crate::app::SystemTitleBar(interface.system_title_bar).decorations(),
         // Window geometry is a platform boundary; `px` is the API's unit.
         window_min_size: Some(gpui_kit::Size {
             width: px(960.),
@@ -221,6 +230,8 @@ pub struct Workspace {
     /// 同步. Without services in UI tests, so it never reaches a folder
     /// unless a test hands it a store.
     pub(super) sync: Entity<SyncService>,
+    /// 应用 › 网络. Without a keychain and a network in UI tests.
+    pub(super) network: super::network::NetworkServices,
     /// 匿名使用统计. Production only, like the CLI server: UI tests hand in
     /// one that only records.
     pub(super) analytics: Option<super::analytics::Reporting>,
@@ -272,6 +283,10 @@ pub struct Workspace {
     /// The folder the last recording went into, this run: the next one
     /// is offered there.
     pub(super) recording_folder: Option<PathBuf>,
+    /// The status bar's note of what an action just did, and the timer that
+    /// takes it away: see [`Self::show_status_note`].
+    status_note: Option<StatusNote>,
+    status_note_task: Option<Task<()>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -357,26 +372,70 @@ impl Workspace {
         this.compose.update(cx, |pane, _| {
             pane.keep_history(crate::app::compose_history_path())
         });
+        let network =
+            super::network::NetworkServices::system(this.settings.read(cx).settings().network);
+        let proxy = network.proxy.clone();
+        this.set_network_services(network);
         let bundle = cx.app_path().ok();
         this.updater.update(cx, |updater, cx| {
-            updater.set_services(UpdateServices::system(bundle), cx);
+            updater.set_services(UpdateServices::system(bundle, proxy.clone()), cx);
             updater.start(cx);
         });
         this.sync.update(cx, |sync, cx| {
-            sync.set_services(crate::sync::system_services(), cx)
+            sync.set_services(crate::sync::system_services(proxy.clone()), cx)
         });
-        this.set_promotion_services(PromotionServices::system(), cx);
+        this.set_promotion_services(PromotionServices::system(proxy.clone()), cx);
         this.set_assistant_services(
-            crate::assistant::AssistantServices::system(&crate::app::data_dir()),
+            crate::assistant::AssistantServices::system(&crate::app::data_dir(), proxy.clone()),
             cx,
         );
-        if let Some(services) = AnalyticsServices::system() {
+        if let Some(services) = AnalyticsServices::system(proxy) {
             let enabled = this.settings.read(cx).settings().analytics.enabled;
             this.set_analytics(Analytics::start(services, enabled), window, cx);
             this.report_started(cx);
             this.count_automatic_forwards(cx);
         }
         this
+    }
+
+    /// Show `note` on the left of the status bar, in place of the one there:
+    /// for `lasting`, or with `None` until the next note or
+    /// [`Self::clear_status_note`]. One note for the window, whichever tab
+    /// is in front.
+    pub(super) fn show_status_note(
+        &mut self,
+        note: StatusNote,
+        lasting: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_note = Some(note);
+        self.status_note_task = lasting.map(|lasting| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(lasting).await;
+                let _ = this.update(cx, |this, cx| this.clear_status_note(cx));
+            })
+        });
+        cx.notify();
+    }
+
+    /// Take the status bar's note away, before its time if it has one.
+    pub(super) fn clear_status_note(&mut self, cx: &mut Context<Self>) {
+        self.status_note = None;
+        self.status_note_task = None;
+        cx.notify();
+    }
+
+    /// A paste into a terminal tells in the status bar how many characters
+    /// went in: a password pasted into a prompt that doesn't echo, such as
+    /// `sudo`'s, has no other sign of it (PR #214).
+    fn note_paste(&mut self, input: &TerminalInputEvent, cx: &mut Context<Self>) {
+        if let TerminalInput::Paste(text) = input.input() {
+            self.show_status_note(
+                StatusNote::Pasted(character_count(text)),
+                Some(STATUS_NOTE_DURATION),
+                cx,
+            );
+        }
     }
 
     /// Tell the CLI server what it may use: whether 启用外部 CLI is on, and
@@ -415,6 +474,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        TabStrip::init(cx);
         let focus_handle = cx.focus_handle();
         let host_terminals = HostTerminalTransports {
             ssh: remote_terminal_provider,
@@ -444,6 +504,8 @@ impl Workspace {
             updater.set_channel(update_settings.channel, cx);
             updater
         });
+        let network =
+            super::network::NetworkServices::offline(settings.read(cx).settings().network);
         let sync_location = settings.read(cx).settings().sync.location.clone();
         let sync = cx.new(|cx| {
             let mut sync = SyncService::new(store.clone(), cx);
@@ -550,6 +612,7 @@ impl Workspace {
                     this.store.read(cx).forget_kept_outputs();
                 }
                 this.sync_cli_server(cx);
+                this.sync_network(cx);
                 this.sync_updater(cx);
                 this.follow_sync_settings(cx);
                 this.sync_analytics(window, cx);
@@ -787,6 +850,7 @@ impl Workspace {
             promotions,
             sync,
             analytics: None,
+            network,
             local_terminal_provider,
             host_terminals,
             sftp_provider,
@@ -812,6 +876,8 @@ impl Workspace {
             assistant_width: false,
             ssh_dir: None,
             recording_folder: None,
+            status_note: None,
+            status_note_task: None,
             _subscriptions: subscriptions,
         };
         if launch_settings.sidebar_collapsed {
@@ -1111,6 +1177,20 @@ impl Workspace {
         // Tabs reordered, moved, opened or closed: what the next launch
         // opens again.
         self.sync_saved_terminals(cx);
+        self.forget_closed_tabs(cx);
+    }
+
+    /// Drop what the tab bars measured of tabs closed since.
+    fn forget_closed_tabs(&self, cx: &App) {
+        let mut open = HashSet::new();
+        if let Some(tree) = self.dock_area.read(cx).layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, .. } = node.kind() {
+                    open.extend(panels.iter().copied());
+                }
+            });
+        }
+        TabStrip::retain(&open, cx);
     }
 
     pub(super) fn enqueue_prompt(
@@ -1492,7 +1572,7 @@ impl Workspace {
         self.open_remote_terminal(host_id, Some(copy), group, window, cx);
     }
 
-    fn open_remote_terminal(
+    pub(super) fn open_remote_terminal(
         &mut self,
         host_id: HostId,
         copy: Option<TerminalCopy>,
@@ -1874,7 +1954,7 @@ impl Workspace {
         .detach();
     }
 
-    fn on_close_settings(
+    pub(super) fn on_close_settings(
         &mut self,
         _: &CloseSettings,
         window: &mut Window,
@@ -1918,24 +1998,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_terminal(action.0, true, window, cx);
+        self.close_terminal(action.0, Ask::Everything, window, cx);
+    }
+
+    /// Space in a terminal whose connection ended, as the terminal offers:
+    /// nothing is left to end, so 关闭标签前确认 does not ask.
+    fn on_close_ended_terminal(
+        &mut self,
+        action: &CloseEndedTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_terminal(action.0, Ask::Losses, window, cx);
     }
 
     /// Close a remote terminal tab, asking first while its 文件 transfers or
-    /// has files open with changes not saved yet, unless that was asked.
+    /// has files open with changes not saved yet, and otherwise for being a
+    /// terminal, as far as `ask` goes.
     pub(super) fn close_terminal(
         &mut self,
         id: RemoteTerminalId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(&sidebar) = self.file_sidebars.get(&id)
-            && self.ask_before_closing(sidebar, ask_about_unsaved, true, window, cx)
+            && self.ask_before_closing(sidebar, ask, true, window, cx)
         {
             return;
         }
-        self.remove_terminal(id, window, cx);
+        if !self.confirm_closing(CenterTab::Terminal(id), ask, window, cx) {
+            self.remove_terminal(id, window, cx);
+        }
     }
 
     fn remove_terminal(
@@ -1956,20 +2050,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_explorer(action.0, true, window, cx);
+        self.close_explorer(action.0, Ask::Everything, window, cx);
     }
 
-    /// Close an SFTP tab, asking first while it transfers, and while files
-    /// it opened have changes not saved yet unless that was asked already.
+    /// Close an SFTP tab, asking first while it transfers or files it opened
+    /// have changes not saved yet, and otherwise for being an SFTP tab, as
+    /// far as `ask` goes.
     pub(super) fn close_explorer(
         &mut self,
         id: ExplorerId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.explorers.contains_key(&id)
-            && !self.ask_before_closing(id, ask_about_unsaved, false, window, cx)
+            && !self.ask_before_closing(id, ask, false, window, cx)
+            && !self.confirm_closing(CenterTab::Explorer(id), ask, window, cx)
         {
             self.remove_explorer(id, window, cx);
         }
@@ -1982,7 +2078,7 @@ impl Workspace {
     fn ask_before_closing(
         &mut self,
         id: ExplorerId,
-        ask_about_unsaved: bool,
+        ask: Ask,
         terminal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1994,7 +2090,7 @@ impl Workspace {
         // Its remote files close with it: changes not saved yet would be
         // lost, so the question names them, and those a program here saved
         // that are not on the server yet.
-        let unsaved = if ask_about_unsaved {
+        let unsaved = if ask != Ask::Transfers {
             let mut names = self.unsaved_files(&self.editors_of(id, cx), cx);
             names.extend(self.unsent_copies(&[id], cx));
             names.sort();
@@ -2103,6 +2199,28 @@ impl Workspace {
                 TransferDirection::Upload => Counter::Upload,
                 TransferDirection::Download => Counter::Download,
             }),
+            // Saved like any setting, for every tab and the next launch.
+            ExplorerCommand::RememberDownloadFolder { path } => {
+                self.settings.update(cx, |settings, cx| {
+                    settings.update(
+                        |settings| settings.local_folders.download = Some(path.clone()),
+                        cx,
+                    )
+                })
+            }
+            // Saved like any setting, for the next queue and the next launch.
+            ExplorerCommand::RememberQueueHeight { height } => {
+                let sidebar = panel.read(cx).is_sidebar();
+                let height = *height as f32;
+                self.settings.update(cx, |settings, cx| {
+                    settings.update(
+                        |settings| {
+                            settings.queue_heights = settings.queue_heights.with(sidebar, height)
+                        },
+                        cx,
+                    )
+                })
+            }
             // The sidebar's 文件 has no 查找文件 to count.
             ExplorerCommand::FindFiles
                 if panel.read(cx).connection_state() == ConnectionState::Connected
@@ -2125,6 +2243,10 @@ impl Workspace {
         }
         if matches!(action.command(), ExplorerCommand::CloseConfirmed) {
             self.remove_explorer(action.explorer(), window, cx);
+        } else if let ExplorerCommand::OpenInTerminal { remote, path } = action.command() {
+            self.open_in_terminal(action.explorer(), *remote, path, window, cx);
+        } else if let ExplorerCommand::InsertPaths { paths, .. } = action.command() {
+            self.insert_paths(action.explorer(), paths, window, cx);
         } else {
             panel.update(cx, |panel, cx| panel.execute(action.command(), window, cx));
         }
@@ -2147,13 +2269,25 @@ impl Workspace {
         }
     }
 
-    pub(super) fn on_close_local_terminal(
+    fn on_close_local_terminal(
         &mut self,
         action: &CloseLocalTerminal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(panel) = self.local_terminals.get(&action.0).cloned() {
+        self.close_local_terminal(action.0, Ask::Everything, window, cx);
+    }
+
+    pub(super) fn close_local_terminal(
+        &mut self,
+        id: LocalTerminalId,
+        ask: Ask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.local_terminals.get(&id).cloned()
+            && !self.confirm_closing(CenterTab::LocalTerminal(id), ask, window, cx)
+        {
             self.dock_area
                 .update(cx, |area, cx| area.remove_panel(panel, window, cx));
         }
@@ -2166,26 +2300,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.active_tab {
-            self.close_center_tab(tab, window, cx);
-        }
-    }
-
-    /// Close one center tab through its own close path, so an explorer that
-    /// is uploading still asks first.
-    pub(super) fn close_center_tab(
-        &mut self,
-        tab: CenterTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match tab {
-            CenterTab::Terminal(id) => self.on_close_terminal(&CloseTerminal(id), window, cx),
-            CenterTab::Explorer(id) => self.on_close_explorer(&CloseExplorer(id), window, cx),
-            CenterTab::LocalTerminal(id) => {
-                self.on_close_local_terminal(&CloseLocalTerminal(id), window, cx)
-            }
-            CenterTab::Settings => self.on_close_settings(&CloseSettings, window, cx),
-            CenterTab::Editor(id) => self.on_close_editor(&CloseEditor(id), window, cx),
+            self.close_center_tab(tab, Ask::Everything, window, cx);
         }
     }
 
@@ -3012,7 +3127,11 @@ fn new_terminal_panel(
         window,
         |this, _, event: &TerminalPanelEvent, window, cx| match event {
             TerminalPanelEvent::Input(id, input) => {
+                this.note_paste(input, cx);
                 this.broadcast_input(CenterTab::Terminal(*id), input, cx);
+            }
+            TerminalPanelEvent::Copied(count) => {
+                this.show_status_note(StatusNote::Copied(*count), Some(STATUS_NOTE_DURATION), cx);
             }
             TerminalPanelEvent::Activated(terminal_id, _) => {
                 this.set_active_tab(Some(CenterTab::Terminal(*terminal_id)), window, cx)
@@ -3058,16 +3177,17 @@ fn new_terminal_panel(
                     this.check_directory_follow(*terminal_id, window, cx);
                 }
                 // 文件 comes back with its terminal: a channel on the new
-                // connection, whatever the old one's state.
-                if let Some(panel) = this.file_sidebar(*terminal_id).cloned()
-                    && panel.read(cx).can_reconnect()
-                {
-                    let id = panel.read(cx).id();
-                    this.on_explorer_action(
-                        &ExplorerAction::new(id, ExplorerCommand::Reconnect),
-                        window,
-                        cx,
-                    );
+                // connection, whatever the old one's state, once what it
+                // still runs on the old one is done.
+                if let Some(panel) = this.file_sidebar(*terminal_id).cloned() {
+                    panel.update(cx, |panel, cx| panel.terminal_connected(window, cx));
+                }
+            }
+            // The server ended the shell, maybe for want of input (`TMOUT`):
+            // 文件's transfers go on, and its connection with them.
+            TerminalPanelEvent::ShellExited(terminal_id) => {
+                if let Some(panel) = this.file_sidebar(*terminal_id).cloned() {
+                    panel.update(cx, |panel, cx| panel.shell_exited(window, cx));
                 }
             }
             TerminalPanelEvent::PromptRequested(terminal_id, host_id, prompt) => this
@@ -3275,7 +3395,11 @@ fn new_local_terminal_panel(
         window,
         |this, panel, event: &LocalTerminalPanelEvent, window, cx| match event {
             LocalTerminalPanelEvent::Input(id, input) => {
+                this.note_paste(input, cx);
                 this.broadcast_input(CenterTab::LocalTerminal(*id), input, cx);
+            }
+            LocalTerminalPanelEvent::Copied(count) => {
+                this.show_status_note(StatusNote::Copied(*count), Some(STATUS_NOTE_DURATION), cx);
             }
             LocalTerminalPanelEvent::Activated(id) => {
                 this.set_active_tab(Some(CenterTab::LocalTerminal(*id)), window, cx);
@@ -3417,6 +3541,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_import_mobaxterm))
             .on_action(cx.listener(Self::on_import_securecrt))
             .on_action(cx.listener(Self::on_import_jumpserver))
+            .on_action(cx.listener(Self::on_import_electerm))
             .on_action(cx.listener(Self::on_export_ssh_config))
             .on_action(cx.listener(Self::on_export_group_ssh_config))
             .on_action(cx.listener(Self::on_expand_all_groups))
@@ -3426,7 +3551,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_delete_group))
             .on_action(cx.listener(Self::on_connect_host))
             .on_action(cx.listener(Self::on_duplicate_terminal))
+            .on_action(cx.listener(Self::on_set_proxy_mode))
+            .on_action(cx.listener(Self::on_edit_proxy_server))
             .on_action(cx.listener(Self::on_connect_group))
+            .on_action(cx.listener(Self::on_connect_hosts))
+            .on_action(cx.listener(Self::on_copy_host_addresses))
+            .on_action(cx.listener(Self::on_copy_host_ids))
+            .on_action(cx.listener(Self::on_delete_hosts))
             .on_action(cx.listener(Self::on_reconnect_terminal))
             .on_action(cx.listener(Self::on_disconnect_terminal))
             .on_action(cx.listener(Self::on_duplicate_front_terminal))
@@ -3440,6 +3571,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_explorer_action))
             .on_action(cx.listener(Self::on_explorer_shortcut))
             .on_action(cx.listener(Self::on_close_terminal))
+            .on_action(cx.listener(Self::on_close_ended_terminal))
             .on_action(cx.listener(Self::on_close_explorer))
             .on_action(cx.listener(Self::on_close_editor))
             .on_action(cx.listener(Self::on_editor_action))
@@ -3484,6 +3616,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_switch_to_tab))
+            .on_action(cx.listener(Self::on_show_tab))
+            .on_action(cx.listener(Self::on_show_connection_log))
             .on_action(cx.listener(Self::on_close_tabs))
             .on_action(cx.listener(Self::on_rename_terminal))
             .on_action(cx.listener(Self::on_rename_explorer))
@@ -3500,6 +3634,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_clear_terminal))
             .on_action(cx.listener(Self::on_record_terminal))
             .on_action(cx.listener(Self::on_stop_recording_terminal))
+            .on_action(cx.listener(Self::on_send_with_xmodem))
+            .on_action(cx.listener(Self::on_send_with_ymodem))
+            .on_action(cx.listener(Self::on_receive_with_xmodem))
+            .on_action(cx.listener(Self::on_receive_with_ymodem))
             .on_action(cx.listener(Self::on_scroll_terminal_page_up))
             .on_action(cx.listener(Self::on_scroll_terminal_page_down))
             .on_action(cx.listener(Self::on_toggle_host_panel))
@@ -3636,6 +3774,6 @@ impl Render for Workspace {
                         ))
                     }),
             )
-            .child(status)
+            .child(WorkspaceStatusBar::new(status, self.status_note))
     }
 }

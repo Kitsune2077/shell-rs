@@ -106,6 +106,9 @@ pub struct DirectoryEntry {
     metadata: FileMetadata,
     owner: Option<String>,
     group: Option<String>,
+    /// The numeric owner and group, which a change of owner sends: SFTP
+    /// knows no names. `None` when the server leaves them out.
+    ids: Option<(u32, u32)>,
     target_kind: Option<EntryKind>,
     target_path: Option<String>,
 }
@@ -116,6 +119,7 @@ impl DirectoryEntry {
             metadata,
             owner: None,
             group: None,
+            ids: None,
             target_kind: None,
             target_path: None,
         }
@@ -123,6 +127,11 @@ impl DirectoryEntry {
     pub fn with_owner(mut self, owner: Option<String>, group: Option<String>) -> Self {
         self.owner = owner;
         self.group = group;
+        self
+    }
+    /// The numeric owner and group, as `(uid, gid)`.
+    pub fn with_ids(mut self, ids: Option<(u32, u32)>) -> Self {
+        self.ids = ids;
         self
     }
     /// For a symbolic link: the kind of what it points to, `None` when broken.
@@ -147,6 +156,10 @@ impl DirectoryEntry {
     }
     pub fn group(&self) -> Option<&str> {
         self.group.as_deref()
+    }
+    /// `(uid, gid)`.
+    pub fn ids(&self) -> Option<(u32, u32)> {
+        self.ids
     }
     pub fn target_kind(&self) -> Option<EntryKind> {
         self.target_kind
@@ -382,12 +395,57 @@ pub struct TransferProgress {
     pub(crate) current_source: String,
     pub(crate) current_bytes: u64,
     pub(crate) current_total: u64,
+    /// Every file in flight, the one going longest first: as many as
+    /// 最大同时传输数量 lets move at once. Between files the last ones stay
+    /// up, as `current_source` does.
+    pub(crate) files: Vec<FileProgress>,
     /// Time spent transferring, not waiting on questions or reconnects.
     pub(crate) elapsed: Duration,
     /// The size of the files skipped or failed: never sent, but done with.
     pub(crate) settled_bytes: u64,
     /// What a reconnecting batch is waiting for, worded as its first link.
     pub(crate) note: Option<Reason>,
+}
+
+/// A file moving now: where from and where to, and how far it has got.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileProgress {
+    source: String,
+    target: String,
+    bytes: u64,
+    total: u64,
+}
+
+impl FileProgress {
+    pub fn new(
+        source: impl Into<String>,
+        target: impl Into<String>,
+        bytes: u64,
+        total: u64,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            target: target.into(),
+            bytes,
+            total,
+        }
+    }
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+    /// How far it has got, from 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        fraction(self.bytes, self.total)
+    }
 }
 
 /// How one item of a transfer ended, for 详情.
@@ -468,6 +526,35 @@ impl TransferProgress {
         self.current = target.into();
         self.current_bytes = bytes;
         self.current_total = total;
+        self.files = vec![FileProgress::new(
+            self.current_source.clone(),
+            self.current.clone(),
+            bytes,
+            total,
+        )];
+        self
+    }
+    /// How many items the batch has, for fakes and tests.
+    pub fn with_items(mut self, total: usize) -> Self {
+        self.total = total;
+        self
+    }
+    /// What a reconnecting batch waits for, for fakes and tests.
+    pub fn with_note(mut self, note: Reason) -> Self {
+        self.note = Some(note);
+        self
+    }
+    /// The files in flight, the first going longest, for fakes and tests;
+    /// the batch has at least as many items.
+    pub fn with_files(mut self, files: Vec<FileProgress>) -> Self {
+        self.total = self.total.max(files.len());
+        if let Some(first) = files.first() {
+            self.current_source = first.source.clone();
+            self.current = first.target.clone();
+            self.current_bytes = first.bytes;
+            self.current_total = first.total;
+        }
+        self.files = files;
         self
     }
     /// How the batch's items ended so far.
@@ -537,6 +624,11 @@ impl TransferProgress {
     /// How far the file in flight has got, from 0 to 1.
     pub fn current_fraction(&self) -> f32 {
         fraction(self.current_bytes, self.current_total)
+    }
+    /// Every file in flight, the one going longest first; the last ones
+    /// between files, none once the batch is done or broken off.
+    pub fn files(&self) -> &[FileProgress] {
+        &self.files
     }
     pub fn elapsed(&self) -> Duration {
         self.elapsed
@@ -704,6 +796,44 @@ impl PermissionEdit {
         } else {
             mode
         }
+    }
+}
+
+/// One change of owner or group applied to many items, as WinSCP's
+/// properties dialog does: `None` leaves that id as it is on each item.
+/// SFTP sets both ids in one request, so a change of one needs the other's
+/// current value per item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerEdit {
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+impl OwnerEdit {
+    pub fn new(uid: Option<u32>, gid: Option<u32>) -> Self {
+        Self { uid, gid }
+    }
+    pub fn uid(&self) -> Option<u32> {
+        self.uid
+    }
+    pub fn gid(&self) -> Option<u32> {
+        self.gid
+    }
+    pub fn is_empty(&self) -> bool {
+        self.uid.is_none() && self.gid.is_none()
+    }
+    /// The `(uid, gid)` to set on an item whose ids are `current`: `None`
+    /// when they would not change, or when one is kept and the server did
+    /// not say what it is.
+    pub fn apply(&self, current: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let next = match (self.uid, self.gid, current) {
+            (None, None, _) => return None,
+            (Some(uid), Some(gid), _) => (uid, gid),
+            (uid, gid, Some((current_uid, current_gid))) => {
+                (uid.unwrap_or(current_uid), gid.unwrap_or(current_gid))
+            }
+            (_, _, None) => return None,
+        };
+        (Some(next) != current).then_some(next)
     }
 }
 

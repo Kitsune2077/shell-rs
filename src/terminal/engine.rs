@@ -23,9 +23,10 @@ use alacritty_terminal::vte::ansi::{
 use futures::future::{Either, select};
 use gpui_kit::SharedString;
 
-use crate::connection::{ConnectionPrompt, ConnectionPromptReply, Latency};
+use crate::connection::{ConnectionPrompt, ConnectionPromptReply, Latency, LogEvent};
 use crate::host::HostOs;
 use crate::i18n::t;
+use crate::shared::{ConnectionLog, LogLineKind};
 
 use super::charset::OutputDecoder;
 use super::directory::ReportedDirectory;
@@ -42,7 +43,8 @@ use super::notices::{NoticeScanner, ProgramNotice, TerminalNotice};
 use super::recording::{Recorded, RecordingLines, RecordingOutcome, record};
 use super::run::{BusyReason, RunFailure, RunHandle};
 use super::search::{MatchMarker, SearchDirection, SearchMark, SearchPosition, TerminalSearch};
-use super::zmodem::{Fed, Shown, Zmodem, ZmodemControl, ZmodemDirection, ZmodemReply};
+use super::xmodem::ModemTransfer;
+use super::zmodem::{Fed, Shown, TransferDirection, Zmodem, ZmodemControl, ZmodemReply};
 use super::{
     ExecOutput, ExecRequest, SharedTerminalTransportFactory, TerminalChannels, TerminalColors,
     TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalStatus, TerminalTheme,
@@ -137,6 +139,8 @@ pub struct TerminalEngine {
     size: TerminalSize,
     event_sender: mpsc::Sender<TerminalUiEvent>,
     event_task: Option<gpui_kit::Task<()>>,
+    /// What each connection told on its way (连接日志, issue #212).
+    connection_log: gpui_kit::Entity<ConnectionLog>,
 }
 
 /// A recording going on: which one, and the file it goes into.
@@ -170,6 +174,11 @@ impl TerminalEngine {
         );
         let channels = TerminalChannels::default();
         channels.attach(runtime.commands.clone());
+        let connection_log = gpui_kit::AppContext::new(cx, |_| {
+            let mut log = ConnectionLog::default();
+            log.push(LogLineKind::Connecting { again: false });
+            log
+        });
         let highlights_observer = cx.observe_global::<TerminalHighlights>(|this, cx| {
             *this
                 .highlights
@@ -211,6 +220,7 @@ impl TerminalEngine {
             size,
             event_sender,
             event_task: None,
+            connection_log,
         };
         this.event_task = Some(Self::listen(event_receiver, cx));
         this
@@ -273,8 +283,10 @@ impl TerminalEngine {
         match event.kind {
             TerminalUiEventKind::Started => {
                 self.lifecycle = TerminalLifecycle::Running;
+                self.log(LogLineKind::ShellOpened, cx);
                 return Some(TerminalEvent::Started);
             }
+            TerminalUiEventKind::Log(entry) => self.log(LogLineKind::Step(entry), cx),
             TerminalUiEventKind::Wakeup => {
                 self.runtime.wakeup_pending.store(false, Ordering::Release);
             }
@@ -282,12 +294,27 @@ impl TerminalEngine {
             TerminalUiEventKind::ResetTitle => self.title = None,
             TerminalUiEventKind::Exited { code, signal } => {
                 self.append_reconnect_hint();
+                self.log(
+                    LogLineKind::Exited {
+                        code,
+                        signal: signal.clone(),
+                    },
+                    cx,
+                );
                 self.lifecycle = TerminalLifecycle::Exited { code, signal };
                 self.latency = None;
                 self.directory = None;
+                return Some(TerminalEvent::Exited);
             }
             TerminalUiEventKind::Failed(error) => {
                 self.append_reconnect_hint();
+                // Up and running, it went away; else it never came up.
+                let line = if matches!(self.lifecycle, TerminalLifecycle::Running) {
+                    LogLineKind::Lost(error.clone())
+                } else {
+                    LogLineKind::Failed(error.clone())
+                };
+                self.log(line, cx);
                 self.lifecycle = TerminalLifecycle::Failed(error);
                 self.latency = None;
                 self.directory = None;
@@ -334,6 +361,18 @@ impl TerminalEngine {
         None
     }
 
+    /// What each connection of this terminal told on its way.
+    pub fn connection_log(&self) -> gpui_kit::Entity<ConnectionLog> {
+        self.connection_log.clone()
+    }
+
+    fn log(&self, line: LogLineKind, cx: &mut gpui_kit::App) {
+        self.connection_log.update(cx, |log, cx| {
+            log.push(line);
+            cx.notify();
+        });
+    }
+
     pub(super) fn enable_reconnect_on_enter(&mut self) {
         self.reconnect_on_enter = true;
     }
@@ -364,6 +403,7 @@ impl TerminalEngine {
         self.title = None;
         self.latency = None;
         self.directory = None;
+        self.log(LogLineKind::Connecting { again: true }, cx);
         // Matches in the old emulator mean nothing in the new one.
         self.search.replace(None);
         self.runtime = TerminalRuntime::start(
@@ -424,6 +464,7 @@ impl TerminalEngine {
     }
 
     pub fn stop(&mut self, message: &str, cx: &mut gpui_kit::Context<Self>) {
+        self.log(LogLineKind::Stopped(message.to_string()), cx);
         self.generation = self.generation.saturating_add(1);
         self.runtime.shutdown();
         self.channels.detach();
@@ -822,7 +863,7 @@ impl TerminalEngine {
     /// transfer the terminal.
     pub fn upload_dropped(&self, files: Vec<PathBuf>) -> Result<(), SharedString> {
         if self.runtime.transferring() {
-            return Err(t!("terminal.zmodem.busy"));
+            return Err(t!("terminal.transfer.busy"));
         }
         // Sent first: `rz` answers once the other end has run it.
         let _ = self.runtime.zmodem.try_send(ZmodemControl::Dropped(files));
@@ -834,7 +875,28 @@ impl TerminalEngine {
         })
     }
 
-    /// Whether a ZMODEM transfer has the terminal.
+    /// Start an XMODEM or YMODEM transfer the user chose from the menu
+    /// (issue #108), once the other end runs its side. Says why not while
+    /// the terminal is not connected, a transfer has it, or a run that
+    /// another transfer would garble.
+    pub fn start_modem(&self, transfer: ModemTransfer) -> Result<(), SharedString> {
+        if !self.lifecycle.accepts_input() {
+            return Err(t!("terminal.transfer.not_connected"));
+        }
+        if self.runtime.transferring() {
+            return Err(t!("terminal.transfer.busy"));
+        }
+        if lock_run(&self.runtime.run)
+            .as_ref()
+            .is_some_and(RunHandle::is_active)
+        {
+            return Err(t!("terminal.transfer.running_command"));
+        }
+        let _ = self.runtime.zmodem.try_send(ZmodemControl::Start(transfer));
+        Ok(())
+    }
+
+    /// Whether a file transfer (ZMODEM, XMODEM or YMODEM) has the terminal.
     pub fn transferring(&self) -> bool {
         self.runtime.transferring()
     }
@@ -1001,9 +1063,17 @@ fn lock_recording(
 pub enum TerminalEvent {
     /// Emitted only by TerminalView for direct user input, never by the engine.
     Input(super::TerminalInputEvent),
+    /// The user copied the selection to the clipboard: how many characters
+    /// (see [`super::character_count`]). Emitted only by TerminalView;
+    /// what a program copies with OSC 52 doesn't count.
+    Copied(usize),
     /// The shell is there: connected, for a remote terminal, again after
     /// each reconnection.
     Started,
+    /// The shell ended on its own: it exited, or the server ended it. A
+    /// remote terminal's connection may outlive it for a while, as long as
+    /// the right sidebar's 文件 has a channel open on it.
+    Exited,
     PromptRequested(ConnectionPrompt),
     HostOsDetected(HostOs),
     /// The connection failed on a server of old algorithms only, which
@@ -1019,7 +1089,7 @@ pub enum TerminalEvent {
     /// `rz` or `sz` started on the other end: the user chooses the files
     /// to upload or the folder to download into, and the answer goes to
     /// [`TerminalEngine::zmodem_reply`].
-    ZmodemAsk(ZmodemDirection),
+    ZmodemAsk(TransferDirection),
     /// Files were dropped on a terminal that takes them (a remote one),
     /// for [`TerminalEngine::upload_dropped`]. The view sends it.
     FilesDropped(Vec<PathBuf>),
@@ -1236,6 +1306,15 @@ impl TerminalRuntime {
                         }
                         TerminalTransportEvent::Prompt(prompt) => {
                             parser.proxy.send(TerminalUiEventKind::Prompt(prompt));
+                        }
+                        TerminalTransportEvent::Log(entry) => {
+                            // Where OpenSSH shows it, before the shell: the
+                            // notice, or the link the login waits on.
+                            if let LogEvent::Banner(banner) = &entry.event {
+                                append_banner(&parser.term, &mut parser.processor, banner);
+                                parser.proxy.wakeup();
+                            }
+                            parser.proxy.send(TerminalUiEventKind::Log(entry));
                         }
                         TerminalTransportEvent::NeedsLegacyAlgorithms => {
                             parser
@@ -1515,6 +1594,8 @@ enum TerminalUiEventKind {
         signal: Option<String>,
     },
     Failed(String),
+    /// See [`TerminalTransportEvent::Log`].
+    Log(crate::connection::LogEntry),
     /// See [`TerminalTransportEvent::NeedsLegacyAlgorithms`].
     NeedsLegacyAlgorithms,
     Prompt(ConnectionPrompt),
@@ -1532,7 +1613,7 @@ enum TerminalUiEventKind {
     /// A finished line that a 关键字高亮 rule tells of.
     Keyword(KeywordHit),
     /// `rz` or `sz` started: the user chooses files or a folder.
-    ZmodemAsk(ZmodemDirection),
+    ZmodemAsk(TransferDirection),
 }
 
 fn append_message(term: &Arc<FairMutex<AlacrittyTerm>>, message: &str) {
@@ -1553,6 +1634,22 @@ fn append_message_with_processor(
         processor.stop_sync(&mut *term);
     }
     processor.advance(&mut *term, line.as_bytes());
+}
+
+/// The server's banner, on lines of its own: as it came, made safe to show
+/// ([`crate::ssh::safe_banner`]). Not in the host's charset: the protocol
+/// has it in UTF-8.
+fn append_banner(term: &Arc<FairMutex<AlacrittyTerm>>, processor: &mut Processor, banner: &str) {
+    let mut term = term.lock();
+    // After what a reconnected terminal kept, which may end mid-line.
+    let mut text = if term.grid().cursor.point.column.0 == 0 {
+        String::new()
+    } else {
+        "\r\n".to_string()
+    };
+    text.push_str(&banner.replace('\n', "\r\n"));
+    text.push_str("\r\n");
+    processor.advance(&mut *term, text.as_bytes());
 }
 
 /// What waiting for the transport came to.
@@ -2666,6 +2763,30 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
 
+    /// Issue #212: the server's banner, Tailscale's sign-in link, is shown
+    /// before the shell, below what a reconnected terminal kept.
+    #[test]
+    fn the_servers_banner_is_drawn_before_the_shell() {
+        let banner = |text: &str| {
+            TerminalTransportEvent::Log(crate::connection::LogEntry {
+                at: std::time::SystemTime::UNIX_EPOCH,
+                jump_host: None,
+                event: LogEvent::Banner(text.into()),
+            })
+        };
+        let runtime = run_script(vec![
+            TerminalTransportEvent::Replay(b"$ exit".to_vec()),
+            banner("# An additional check.\n# Visit: https://x.test/a"),
+            TerminalTransportEvent::Started,
+            TerminalTransportEvent::Output(b"$ ".to_vec()),
+        ]);
+        let screen = screen_once_it_shows(&runtime, "a\n$");
+        assert!(
+            screen.starts_with("$ exit\n# An additional check.\n# Visit: https://x.test/a\n$"),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn what_a_terminal_kept_is_drawn_above_its_shell() {
         let runtime = run_script(vec![
@@ -2965,7 +3086,7 @@ mod tests {
             .find(|event| matches!(event.kind, TerminalUiEventKind::ZmodemAsk(_)));
         assert!(matches!(
             asked.map(|event| event.kind),
-            Some(TerminalUiEventKind::ZmodemAsk(ZmodemDirection::Download))
+            Some(TerminalUiEventKind::ZmodemAsk(TransferDirection::Download))
         ));
         assert!(runtime.transferring());
         // The header is not for the screen.
@@ -2999,7 +3120,7 @@ mod tests {
             .unwrap();
         assert!(ui.iter().any(|event| matches!(
             event.kind,
-            TerminalUiEventKind::ZmodemAsk(ZmodemDirection::Download)
+            TerminalUiEventKind::ZmodemAsk(TransferDirection::Download)
         )));
         runtime
             .zmodem

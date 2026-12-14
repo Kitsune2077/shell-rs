@@ -19,6 +19,9 @@ pub enum FakeBehavior {
     PrintsBytes(&'static [u8]),
     /// A local shell in this folder, as this computer tells.
     InFolder(&'static str),
+    /// Tells its log it connected to 10.0.1.11:22, whose server sent this
+    /// banner, and logged in, before the shell is up.
+    Banner(&'static str),
     /// Answers what `exec --terminal` types the way a shell whose program
     /// is `exe` would: the probe, then the command line, which prints
     /// `ran` and ends with 0 when `ends`, and runs on otherwise.
@@ -29,6 +32,9 @@ pub enum FakeBehavior {
     /// Runs `rz` when a line of it is typed: says the header `rz` starts
     /// ZMODEM with, and nothing after.
     Rz,
+    /// Ends as a shell does when a line of `exit` is typed, or when the
+    /// server logs it out (`TMOUT`): exited with 0, its run over.
+    Exits,
 }
 
 /// What lrzsz's `rz` prints first: its greeting, then ZRINIT.
@@ -220,6 +226,23 @@ impl TerminalTransport for FakeTerminalTransport {
         if matches!(self.behavior, FakeBehavior::FailFirst) && self.run == 1 {
             anyhow::bail!("测试启动失败");
         }
+        if let FakeBehavior::Banner(banner) = self.behavior {
+            use shellrs::connection::{LogEntry, LogEvent};
+            for event in [
+                LogEvent::Connecting {
+                    host: "10.0.1.11".into(),
+                    port: 22,
+                },
+                LogEvent::Banner(banner.into()),
+                LogEvent::LoggedIn,
+            ] {
+                events.send_blocking(TerminalTransportEvent::Log(LogEntry {
+                    at: std::time::SystemTime::now(),
+                    jump_host: None,
+                    event,
+                }))?;
+            }
+        }
         events.send_blocking(TerminalTransportEvent::Started)?;
         if let FakeBehavior::ReportsOs(os) = self.behavior {
             events.send_blocking(TerminalTransportEvent::HostOsDetected(os))?;
@@ -264,18 +287,28 @@ impl TerminalTransport for FakeTerminalTransport {
                         .unwrap_or_else(|error| error.into_inner())
                         .push(bytes.clone());
                     let mut answer = shell_answer(self.behavior, &bytes);
-                    if matches!(self.behavior, FakeBehavior::Rz) {
+                    let mut exits = false;
+                    if matches!(self.behavior, FakeBehavior::Rz | FakeBehavior::Exits) {
                         line.extend_from_slice(&bytes);
                         if line.ends_with(b"\r") {
-                            if line == b"rz\r" {
+                            if line == b"rz\r" && matches!(self.behavior, FakeBehavior::Rz) {
                                 answer = Some(RZ_STARTS.to_vec());
                             }
+                            exits = line.ends_with(b"exit\r")
+                                && matches!(self.behavior, FakeBehavior::Exits);
                             line.clear();
                         }
                     }
                     events.send_blocking(TerminalTransportEvent::Output(bytes))?;
                     if let Some(answer) = answer {
                         events.send_blocking(TerminalTransportEvent::Output(answer))?;
+                    }
+                    if exits {
+                        events.send_blocking(TerminalTransportEvent::Exited {
+                            code: 0,
+                            signal: None,
+                        })?;
+                        return Ok(());
                     }
                 }
                 // A transfer's bytes are not echoed: the other end takes them.

@@ -48,7 +48,7 @@ The interface is in English, Simplified Chinese and Japanese.
 - Tabbed remote and local terminals (built on `alacritty_terminal`); full-screen programs like vim and htop work as expected.
 - Each tab shows the SSH round-trip latency live.
 - Find (smart case) and local clear; configurable font, size and line height.
-- ZMODEM: `rz` and `sz` upload and download files right in the terminal, over SSH, Telnet or a serial line; drop files on a terminal to upload them.
+- ZMODEM: `rz` and `sz` upload and download files right in the terminal, over SSH, Telnet or a serial line; drop files on a terminal to upload them. XMODEM and YMODEM from the terminal’s menu, for boot loaders such as U-Boot.
 - Drag tabs into side-by-side or stacked splits to watch a terminal and SFTP together.
 
 **Right sidebar tools**
@@ -144,7 +144,7 @@ Once installed, ShellRS keeps itself up to date: it checks, downloads and verifi
 
 1. Click "New host…" in the title bar (⌘N, or Ctrl+Shift+N on Windows and Linux) and fill in the address, port and login. Passwords go into the system keychain.
 2. Double-click a host to open a terminal. On the first connection you're asked to confirm the host key.
-3. Right-click a host and choose "Open SFTP", or click "SFTP" at the right of the terminal's tab bar. Drag files between the two panes to transfer them.
+3. Right-click a host or a terminal tab and choose "Open SFTP" (in a terminal, ⌘⇧S, or Ctrl+Shift+S on Windows and Linux). Drag files between the two panes to transfer them.
 4. The three icons after "ShellRS" in the title bar switch the sidebar between hosts, port forwards and credentials; click the one showing again to hide the sidebar.
 5. ⌘T (Ctrl+Shift+T) opens a local terminal. Drag a tab to the top, bottom, left or right edge of the tab area to split it.
 

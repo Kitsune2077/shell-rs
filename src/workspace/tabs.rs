@@ -1,10 +1,12 @@
-//! Moving between the center's tabs from the keyboard: the next one, the
-//! previous one, or one by its position, within the current tab's group.
+//! Moving between the center's tabs: from the keyboard, the next one, the
+//! previous one, or one by its position, within the current tab's group;
+//! from a tab bar's list of the tabs that do not fit, any one (#210).
 
 use gpui_kit::component::dock::TabGroup;
 use gpui_kit::*;
 
-use crate::app::{NextTab, PreviousTab, SwitchToTab};
+use crate::app::{CenterTab, NextTab, PreviousTab, ShowConnectionLog, ShowTab, SwitchToTab};
+use crate::shared::{RenamableTab as _, open_connection_log};
 
 use super::Workspace;
 
@@ -44,6 +46,56 @@ impl Workspace {
                 group.select_tab(ix, window, cx);
             }
         });
+    }
+
+    /// Show one tab, picked from its tab bar's list of the tabs that do not
+    /// fit. The group scrolls the tab into view itself when it becomes the
+    /// displayed one.
+    pub(super) fn on_show_tab(
+        &mut self,
+        action: &ShowTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((group, panel)) = self.center_tab_location(action.0, cx) else {
+            return;
+        };
+        group.update(cx, |group, cx| {
+            if let Some(ix) = group
+                .panels()
+                .iter()
+                .position(|candidate| candidate.panel_id(cx) == panel)
+            {
+                group.select_tab(ix, window, cx);
+            }
+        });
+    }
+
+    /// 连接日志 of a remote terminal's or SFTP tab, titled after the tab.
+    pub(super) fn on_show_connection_log(
+        &mut self,
+        action: &ShowConnectionLog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (log, name) = match action.0 {
+            CenterTab::Terminal(id) => {
+                let Some(panel) = self.terminals.get(&id) else {
+                    return;
+                };
+                let panel = panel.read(cx);
+                (panel.connection_log(cx), panel.tab_title(cx))
+            }
+            CenterTab::Explorer(id) => {
+                let Some(panel) = self.explorer(id) else {
+                    return;
+                };
+                let panel = panel.read(cx);
+                (panel.connection_log(), panel.tab_title(cx))
+            }
+            _ => return,
+        };
+        open_connection_log(log, name, window, cx);
     }
 
     /// The tab `step` places away from the current one, around the ends.

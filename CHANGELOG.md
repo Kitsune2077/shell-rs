@@ -4,17 +4,40 @@
 
 One section per version, titled `## [version]`, optionally followed by a date. Each section is written in English here and in Chinese in [CHANGELOG.zh.md](CHANGELOG.zh.md), in the same change. The release workflow (`.github/workflows/release.yml`) takes the section with the tag’s version, as it is, for the GitHub release. The website’s changelog shows this file in English and Japanese and CHANGELOG.zh.md in Chinese (ShellRS’s update dialog opens it with What’s new). Written in Markdown, for users.
 
-## [Unreleased]
+## [0.1.23]
 
 ### Added
 
+- Import hosts from a JumpServer bastion host (3 and 4, Community Edition): in the host list’s “…” menu, sign in with an account password or an API key (AccessKey), pick one or more organizations and the assets and accounts you may use, grouped by the bastion’s asset tree, and import the chosen rows. Every connection then mints a one-time token at the bastion, so the assets’ own credentials never leave it and each session is audited there; SFTP and the external CLI work as for any host. An account with MFA uses an API key. Imported hosts don’t sync between devices.
 - Importing from JumpServer can pick several organizations at once: the organization step is a list of checkboxes, the ticked organizations are read together into one table, and each organization keeps a source of its own (its hosts connect through that organization). When several are read at once, the default group path starts with the organization's name, so groups that share a name stay apart.
 - A host entered through JumpServer now probes the system it runs: koko serves a bare command beside the terminal's shell, so after the first connection the host's mark becomes the real system (Ubuntu, CentOS, Windows and the rest) instead of staying on the bastion's platform name.
+- Select several hosts in the host list: ⌘-click (Ctrl-click on Windows and Linux) adds or removes one, and Shift-click selects every host between. Right-click one of them to connect to them all (each in its own tab; more than 10 asks first), copy their addresses or IDs one per line, or delete them with a single confirmation; Enter connects them all. ([#201](https://github.com/since2006/shell-rs/issues/201))
+- The login banner a server sends (an SSH banner, such as a bastion host’s terms of use, or the sign-in link Tailscale SSH gives when it requires an additional check) now shows in the terminal before the shell’s output, as with OpenSSH, and below “Connecting to SFTP…” while an SFTP tab connects. Its links can be clicked. ([#212](https://github.com/since2006/shell-rs/issues/212))
+- “Connection log” in the menu of an SSH terminal tab or an SFTP tab lists each step of the tab’s connections, much like `ssh -v`: the proxy or jump hosts on the way, the address reached, the server version, the algorithms, the host key, each authentication method tried with the server’s answer, and why a connection failed. “Copy” copies it to paste into an issue; passwords and other secrets are never logged. ([#212](https://github.com/since2006/shell-rs/issues/212))
+- Hosts have an “Encoding” setting under “Advanced”: UTF-8 (the default), GBK, Big5, Shift_JIS or EUC-JP. On older servers and devices whose system isn’t in UTF-8, text in the terminal no longer comes out garbled, and what you type reaches them correctly. SSH, Telnet and serial hosts all have it. ([#117](https://github.com/since2006/shell-rs/issues/117))
+- Settings › General › Network › Proxy, for ShellRS’s own requests (update checks and downloads, WebDAV and S3 sync, the AI assistant, usage statistics): System (the default, as before), No proxy, or Manual, an HTTP or SOCKS5 proxy with an optional username and password, the password kept in the system keychain. Connections to hosts aren’t affected, and addresses on this computer and the local network are reached directly. ([#204](https://github.com/since2006/shell-rs/issues/204))
+- “Confirm before closing tabs” in Settings › Terminal › Interaction, on by default: closing a terminal or SFTP tab asks first, so a stray click on × no longer ends a session. Closing several tabs at once asks once, and Space in a disconnected terminal still closes it right away. ([#205](https://github.com/since2006/shell-rs/issues/205))
+- When the tabs don’t all fit, a ⌄ button at the right of the tab bar lists the ones not fully in view; click one to switch to it. ([#210](https://github.com/since2006/shell-rs/issues/210))
+- Settings › SFTP › Local folder › Default folder sets where the local side of a new SFTP tab opens, and the download dialog remembers the folder you last chose in it. ([#199](https://github.com/since2006/shell-rs/issues/199))
+- Import hosts from electerm, from the file “Export” saves in its sync settings: as with the other imports, groups come along and passwords aren’t read. ([#215](https://github.com/since2006/shell-rs/pull/215))
+- Drag the icons in Settings › Terminal › Sidebar tools to put the right sidebar’s tools beside remote terminals in the order you like. ([#208](https://github.com/since2006/shell-rs/pull/208))
+- After you paste into a terminal or copy from it, the status bar shows “Pasted 12 characters” or “Copied 12 characters” for a few seconds: a paste into a password prompt that doesn’t echo, such as `sudo`’s, now shows that it went in. ([#214](https://github.com/since2006/shell-rs/pull/214))
+
+### Improved
+
+- On Linux, ShellRS draws its own window frame: the title bar follows the theme, and the window has rounded corners and a shadow and resizes from its edges. Before, desktops such as KDE and Kylin put their own title bar above ShellRS’s. If the window looks or moves wrong on your desktop, turn on “Use system title bar” in Appearance › Interface. ([#196](https://github.com/since2006/shell-rs/issues/196))
+- In the transfer queue, each file being transferred at the same time has its own progress bar (a batch transfers up to 3 at once by default), in SFTP tabs and in Files in the right sidebar. The narrow queue in Files is laid out again, with what’s transferring and its status, where it goes, and the total progress with speed and time left on lines of their own. The queue keeps the height you drag it to, one for SFTP tabs and one for Files, and keeps it when the window is resized. ([#209](https://github.com/since2006/shell-rs/issues/209))
+- Remote terminal and SFTP tab menus have “Copy ID” after “Copy IP”.
+- The tab bar no longer has its own “SFTP”, “Reconnect” and “Restart” buttons, leaving more room for tabs; they’re in the tab’s menu, the terminal’s context menu and the tab bar’s “…” menu. ([#210](https://github.com/since2006/shell-rs/issues/210))
+- The new and edit host dialogs are a little wider, with the username beside the password or credential.
 
 ### Fixed
 
 - Assets disabled on the bastion host, which cannot be entered, are no longer offered for import: they are skipped as their details are read and counted above the table, rather than imported and failing on the first double-click.
 - On Windows, ShellRS could stop taking any mouse click after being open for a long time, the close button included: a remote program starting `rz` / `sz` opens the system's file or folder picker, a native modal window that disables the whole main window. If that picker was behind the window, hidden, or on a monitor that had been unplugged, it could not be seen or answered. The window is now brought forward before the picker, a picker for a locked app is declined, and a watchdog shows the last dialog, moves it onto the current monitor and brings it to the front when the disabled window is clicked.
+- Transfers in Files in the right sidebar no longer stop when the server ends the shell (an idle logout set by `TMOUT`, or `exit`): the connection stays until they finish, and the queue says so. ([#209](https://github.com/since2006/shell-rs/issues/209))
+- On Linux with X11, typing Chinese with fcitx 4 (the input method framework of Kylin V10, UOS and similar systems) no longer crashes ShellRS. ([#207](https://github.com/since2006/shell-rs/issues/207))
+- An SFTP folder holding an item whose name isn’t UTF-8 (such as a Chinese name an old bastion host gave in GBK) couldn’t be opened at all. The other items now list as usual, and those items show too, but for now they can only be seen. ([#117](https://github.com/since2006/shell-rs/issues/117))
 
 ## [0.1.23-beta.5]
 
@@ -48,6 +71,7 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 
 - Import from JumpServer no longer crashes the app right after signing in: the wizard's requests ran on a thread with no runtime of the client's own.
 - Import from JumpServer works against JumpServer 5 too: the platform of an asset is read as servers write it, the connection token names the client method newer servers require, a node's group path no longer starts with the organization's own node, an account whose role may not list organizations reads its own organization as the web UI does, and an asset that doesn't serve SFTP on the bastion says so when an SFTP tab is opened. It was tested against a real JumpServer 5.2.1.
+
 
 ## [0.1.23-beta.1]
 

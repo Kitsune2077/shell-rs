@@ -27,6 +27,7 @@ pub mod jumpserver;
 pub mod kubernetes;
 pub mod monitor;
 pub mod netstat;
+pub mod network;
 pub mod processes;
 pub mod project;
 pub mod promotion;

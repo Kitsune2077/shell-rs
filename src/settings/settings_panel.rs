@@ -30,7 +30,7 @@ use crate::explorer::{FileIcon, FileIconKind};
 use crate::host::HostStore;
 use crate::i18n::t;
 use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
-use crate::shared::{ClosableTabTitle, Segment, SegmentedControl, close_tab_items};
+use crate::shared::{ClosableTabTitle, Segment, SegmentedControl, close_tab_items, tab_bar_suffix};
 use crate::sync::SyncService;
 use crate::terminal::{
     FONT_SIZE_RANGE, LINE_HEIGHT_RANGE, TerminalColors, TerminalCursorStyle, TerminalFont,
@@ -41,9 +41,10 @@ use crate::update::{Phase, Tone, UpdateSnapshot, UpdateStep, Updater, build_info
 use super::background_images::{BackgroundImagesEditor, background_group};
 use super::external_editor_editor::{ExternalEditorEditor, external_editor_field};
 use super::highlight_rules::HighlightRulesEditor;
+use super::local_folder_editor::{LocalFolder, LocalFolderEditor, local_folder_field};
 use super::local_shell_editor::{LocalShellEditor, local_shell_field};
 use super::shortcuts_editor::{ShortcutsEditor, shortcut_groups};
-use super::sidebar_tools::sidebar_tools_group;
+use super::sidebar_tools::{DragLanding, sidebar_tools_group};
 use super::terminal_themes::{app_follows_item, terminal_theme_item};
 use super::{
     AppSettings, Choice, INTERFACE_FONT_SIZE_RANGE, NotificationSettings, SettingsStore,
@@ -77,6 +78,9 @@ pub struct SettingsPanel {
     /// The rule table of 关键字高亮, whose fields keep their state across
     /// the page's renders.
     highlight_rules: Entity<HighlightRulesEditor>,
+    /// 侧栏功能's drag: where it would land, which the page watches to
+    /// draw the slot line as the drag moves.
+    drag_landing: Entity<DragLanding>,
     /// 外观's background pictures, whose sliders keep their thumbs.
     background_images: Entity<BackgroundImagesEditor>,
     /// 键盘快捷键, which knows which shortcut is taking new keys.
@@ -85,6 +89,10 @@ pub struct SettingsPanel {
     local_shell: Entity<LocalShellEditor>,
     /// SFTP › 打开文件's field.
     external_editor: Entity<ExternalEditorEditor>,
+    /// SFTP › 本地目录's field.
+    local_folder: Entity<LocalFolderEditor>,
+    /// SFTP › 打开文件's 临时文件夹.
+    temporary_folder: Entity<LocalFolderEditor>,
     /// The monospace families to choose the terminal font from; empty until
     /// the scan in the background comes back.
     font_families: &'static [SharedString],
@@ -97,7 +105,7 @@ pub struct SettingsPanel {
     restarts: u64,
     focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
-    _subscriptions: [Subscription; 9],
+    _subscriptions: [Subscription; 12],
     _font_scan: Task<()>,
     _lock_subscription: Option<Subscription>,
 }
@@ -117,13 +125,21 @@ impl SettingsPanel {
         let shortcuts = cx.new(|cx| ShortcutsEditor::new(store.clone(), window, cx));
         let local_shell = cx.new(|cx| LocalShellEditor::new(store.clone(), window, cx));
         let external_editor = cx.new(|cx| ExternalEditorEditor::new(store.clone(), window, cx));
+        let local_folder =
+            cx.new(|cx| LocalFolderEditor::new(LocalFolder::Start, store.clone(), window, cx));
+        let temporary_folder =
+            cx.new(|cx| LocalFolderEditor::new(LocalFolder::Temporary, store.clone(), window, cx));
+        let drag_landing = cx.new(|_| DragLanding::default());
         let subscriptions = [
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&hosts, |_, _, cx| cx.notify()),
+            cx.observe(&drag_landing, |_, _, cx| cx.notify()),
             cx.observe(&background_images, |_, _, cx| cx.notify()),
             cx.observe(&shortcuts, |_, _, cx| cx.notify()),
             cx.observe(&local_shell, |_, _, cx| cx.notify()),
             cx.observe(&external_editor, |_, _, cx| cx.notify()),
+            cx.observe(&local_folder, |_, _, cx| cx.notify()),
+            cx.observe(&temporary_folder, |_, _, cx| cx.notify()),
             cx.observe(&integration, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
             cx.observe(&sync, |_, _, cx| cx.notify()),
@@ -150,10 +166,13 @@ impl SettingsPanel {
             updater,
             sync,
             highlight_rules,
+            drag_landing,
             background_images,
             shortcuts,
             local_shell,
             external_editor,
+            local_folder,
+            temporary_folder,
             font_families: &[],
             shown_category: Rc::default(),
             restarts: 0,
@@ -235,7 +254,13 @@ impl Panel for SettingsPanel {
             t!("settings.tab.title"),
         )
         .closable("close-settings", Box::new(CloseSettings))
+        .listed(CenterTab::Settings, panel)
         .context_menu(move |menu, _, cx| tab_menu(menu, group.clone(), panel, cx))
+    }
+
+    /// The list of the tabs that do not fit, when some do not.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        tab_bar_suffix(cx.entity_id(), self.focus_handle(cx), None, cx)
     }
 
     fn dropdown_menu(
@@ -373,52 +398,60 @@ impl Category {
 fn appearance_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
     let store = &panel.store;
     let (compact_reader, compact_writer) = (store.clone(), store.clone());
+    let interface = SettingGroup::new()
+        .title(t!("settings.appearance.interface"))
+        .items([
+            SettingItem::new(
+                t!("settings.appearance.language"),
+                choice_field(
+                    store,
+                    |settings| settings.language,
+                    |settings, language| settings.language = language,
+                ),
+            ),
+            SettingItem::new(
+                t!("settings.appearance.mode"),
+                choice_field(
+                    store,
+                    |settings| settings.appearance,
+                    |settings, appearance| settings.appearance = appearance,
+                ),
+            ),
+            SettingItem::new(
+                t!("settings.appearance.font_size"),
+                font_size_field(
+                    store,
+                    INTERFACE_FONT_SIZE_RANGE,
+                    |settings| settings.interface.font_size,
+                    |settings, size| settings.interface.font_size = size,
+                ),
+            )
+            .description(t!("settings.appearance.font_size_description"))
+            .keywords(keywords(t!("settings.appearance.font_size_keywords"))),
+            SettingItem::new(
+                t!("settings.appearance.compact_mode"),
+                SettingField::switch(
+                    move |cx| compact_reader.read(cx).settings().interface.compact_mode,
+                    move |on, cx| {
+                        compact_writer.update(cx, |store, cx| {
+                            store.update(|settings| settings.interface.compact_mode = on, cx)
+                        });
+                    },
+                )
+                .default_value(false),
+            )
+            .description(t!("settings.appearance.compact_mode_description"))
+            .keywords(keywords(t!("settings.appearance.compact_mode_keywords"))),
+        ]);
+    // Only Linux lets an app draw its frame or leave it to the desktop;
+    // elsewhere the choice means nothing.
+    let interface = if cfg!(target_os = "linux") {
+        interface.item(system_title_bar_item(store))
+    } else {
+        interface
+    };
     vec![
-        SettingGroup::new()
-            .title(t!("settings.appearance.interface"))
-            .items([
-                SettingItem::new(
-                    t!("settings.appearance.language"),
-                    choice_field(
-                        store,
-                        |settings| settings.language,
-                        |settings, language| settings.language = language,
-                    ),
-                ),
-                SettingItem::new(
-                    t!("settings.appearance.mode"),
-                    choice_field(
-                        store,
-                        |settings| settings.appearance,
-                        |settings, appearance| settings.appearance = appearance,
-                    ),
-                ),
-                SettingItem::new(
-                    t!("settings.appearance.font_size"),
-                    font_size_field(
-                        store,
-                        INTERFACE_FONT_SIZE_RANGE,
-                        |settings| settings.interface.font_size,
-                        |settings, size| settings.interface.font_size = size,
-                    ),
-                )
-                .description(t!("settings.appearance.font_size_description"))
-                .keywords(keywords(t!("settings.appearance.font_size_keywords"))),
-                SettingItem::new(
-                    t!("settings.appearance.compact_mode"),
-                    SettingField::switch(
-                        move |cx| compact_reader.read(cx).settings().interface.compact_mode,
-                        move |on, cx| {
-                            compact_writer.update(cx, |store, cx| {
-                                store.update(|settings| settings.interface.compact_mode = on, cx)
-                            });
-                        },
-                    )
-                    .default_value(false),
-                )
-                .description(t!("settings.appearance.compact_mode_description"))
-                .keywords(keywords(t!("settings.appearance.compact_mode_keywords"))),
-            ]),
+        interface,
         SettingGroup::new()
             .title(t!("settings.appearance.theme"))
             .description(t!("settings.appearance.theme_description"))
@@ -426,6 +459,29 @@ fn appearance_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
         background_group(&panel.background_images, store, ThemeMode::Light),
         background_group(&panel.background_images, store, ThemeMode::Dark),
     ]
+}
+
+/// 外观 › 常规 › 使用系统标题栏 (issue #196, Linux only): the desktop's title
+/// bar and window buttons over ShellRS's own frame. The open windows change
+/// at once.
+fn system_title_bar_item(store: &Entity<SettingsStore>) -> SettingItem {
+    let (reader, writer) = (store.clone(), store.clone());
+    SettingItem::new(
+        t!("settings.appearance.system_title_bar"),
+        SettingField::switch(
+            move |cx| reader.read(cx).settings().interface.system_title_bar,
+            move |on, cx| {
+                writer.update(cx, |store, cx| {
+                    store.update(|settings| settings.interface.system_title_bar = on, cx)
+                });
+            },
+        )
+        .default_value(false),
+    )
+    .description(t!("settings.appearance.system_title_bar_description"))
+    .keywords(keywords(t!(
+        "settings.appearance.system_title_bar_keywords"
+    )))
 }
 
 /// What the preview shows: letters, digits, the characters that are easy to
@@ -499,7 +555,7 @@ fn terminal_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 .keywords(keywords(t!("settings.terminal.preview_keywords"))),
             ]),
         interaction_group(store),
-        sidebar_tools_group(store),
+        sidebar_tools_group(&panel.drag_landing, store),
         notification_group(store),
         local_terminal_group(panel),
     ]
@@ -545,10 +601,12 @@ fn local_terminal_group(panel: &SettingsPanel) -> SettingGroup {
         ])
 }
 
-/// 终端 → 终端交互: mouse behavior and the default cursor.
+/// 终端 → 终端交互: mouse behavior, the default cursor, and whether closing
+/// a tab asks.
 fn interaction_group(store: &Entity<SettingsStore>) -> SettingGroup {
     let (reader, writer) = (store.clone(), store.clone());
     let (cursor_reader, cursor_writer) = (store.clone(), store.clone());
+    let (close_reader, close_writer) = (store.clone(), store.clone());
     SettingGroup::new()
         .title(t!("settings.interaction.title"))
         .items([
@@ -618,6 +676,28 @@ fn interaction_group(store: &Entity<SettingsStore>) -> SettingGroup {
                 )
                 .default_value(true),
             ),
+            SettingItem::new(
+                t!("settings.interaction.confirm_close"),
+                SettingField::switch(
+                    move |cx| {
+                        close_reader
+                            .read(cx)
+                            .settings()
+                            .terminal_interaction
+                            .confirm_close
+                    },
+                    move |on, cx| {
+                        close_writer.update(cx, |store, cx| {
+                            store.update(
+                                |settings| settings.terminal_interaction.confirm_close = on,
+                                cx,
+                            )
+                        });
+                    },
+                )
+                .default_value(true),
+            )
+            .description(t!("settings.interaction.confirm_close_description")),
         ])
 }
 
@@ -740,13 +820,24 @@ const FILE_ICON_PREVIEW: &[(&str, FileIconKind)] = &[
     ("backup.tar.gz", FileIconKind::File),
 ];
 
-/// SFTP: how many files move at once, the program files open with, the
-/// right sidebar's 文件, and the file lists' icons and how they look.
+/// SFTP: how many files move at once, where the local side opens, the
+/// program files open with, the right sidebar's 文件, and the file lists'
+/// icons and how they look.
 fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
     let (follow_reader, follow_writer) = (panel.store.clone(), panel.store.clone());
     let (editor, reset, editor_store) = (
         panel.external_editor.clone(),
         panel.external_editor.clone(),
+        panel.store.clone(),
+    );
+    let (folder, folder_reset, folder_store) = (
+        panel.local_folder.clone(),
+        panel.local_folder.clone(),
+        panel.store.clone(),
+    );
+    let (temporary, temporary_reset, temporary_store) = (
+        panel.temporary_folder.clone(),
+        panel.temporary_folder.clone(),
         panel.store.clone(),
     );
     vec![
@@ -758,31 +849,75 @@ fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
             )
             .description(t!("settings.sftp.parallel_description"))
             .keywords(keywords(t!("settings.sftp.parallel_keywords")))]),
-        // The row stacks, so a path with its arguments has the page's width.
+        // The row stacks, so a long path has the page's width.
         SettingGroup::new()
-            .title(t!("settings.sftp.open_files"))
+            .title(t!("settings.sftp.local_folder"))
             .items([SettingItem::new(
-                t!("settings.external_editor.title"),
+                t!("settings.local_folder.title"),
                 SettingField::render(move |options, _, cx| {
-                    external_editor_field(&editor, options, cx)
+                    local_folder_field(&folder, options, cx)
                 })
                 .on_reset(
                     move |cx| {
-                        editor_store
-                            .read(cx)
-                            .settings()
-                            .external_editor
-                            .command
+                        LocalFolder::Start
+                            .stored(&folder_store.read(cx).settings())
                             .is_some()
                     },
                     move |window, cx| {
-                        reset.update(cx, |editor, cx| editor.choose(None, window, cx));
+                        folder_reset.update(cx, |editor, cx| editor.choose(None, window, cx));
                     },
                 ),
             )
-            .description(t!("settings.external_editor.description"))
+            .description(t!("settings.local_folder.description"))
             .layout(Axis::Vertical)
-            .keywords(keywords(t!("settings.external_editor.keywords")))]),
+            .keywords(keywords(t!("settings.local_folder.keywords")))]),
+        // As above, for a path with its arguments.
+        SettingGroup::new()
+            .title(t!("settings.sftp.open_files"))
+            .items([
+                SettingItem::new(
+                    t!("settings.external_editor.title"),
+                    SettingField::render(move |options, _, cx| {
+                        external_editor_field(&editor, options, cx)
+                    })
+                    .on_reset(
+                        move |cx| {
+                            editor_store
+                                .read(cx)
+                                .settings()
+                                .external_editor
+                                .command
+                                .is_some()
+                        },
+                        move |window, cx| {
+                            reset.update(cx, |editor, cx| editor.choose(None, window, cx));
+                        },
+                    ),
+                )
+                .description(t!("settings.external_editor.description"))
+                .layout(Axis::Vertical)
+                .keywords(keywords(t!("settings.external_editor.keywords"))),
+                SettingItem::new(
+                    t!("settings.temporary_folder.title"),
+                    SettingField::render(move |options, _, cx| {
+                        local_folder_field(&temporary, options, cx)
+                    })
+                    .on_reset(
+                        move |cx| {
+                            LocalFolder::Temporary
+                                .stored(&temporary_store.read(cx).settings())
+                                .is_some()
+                        },
+                        move |window, cx| {
+                            temporary_reset
+                                .update(cx, |editor, cx| editor.choose(None, window, cx));
+                        },
+                    ),
+                )
+                .description(t!("settings.temporary_folder.description"))
+                .layout(Axis::Vertical)
+                .keywords(keywords(t!("settings.temporary_folder.keywords"))),
+            ]),
         SettingGroup::new()
             .title(t!("settings.sftp.file_sidebar"))
             .items([SettingItem::new(
@@ -1002,7 +1137,8 @@ fn sync_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     super::sync_page::sync_groups(&panel.sync, cx)
 }
 
-/// 应用 → 窗口: what the next launch restores of the main window.
+/// 应用: 窗口, what the next launch restores of the main window; 应用锁;
+/// and 网络.
 fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     let store = &panel.store;
     let switch =
@@ -1065,7 +1201,11 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     } else {
         window_group
     };
-    vec![window_group, app_lock_group(&panel.store, cx)]
+    vec![
+        window_group,
+        app_lock_group(&panel.store, cx),
+        super::network_page::network_group(&panel.store, cx),
+    ]
 }
 
 /// 侧栏宽度: the widths the sidebars were dragged to, kept for the next

@@ -80,6 +80,9 @@ pub struct FileEntry {
     pub permissions: Option<u32>,
     pub owner: Option<SharedString>,
     pub group: Option<SharedString>,
+    /// The numeric owner and group, `(uid, gid)`, which 属性 changes them
+    /// by; `None` on this computer and when the server leaves them out.
+    pub ids: Option<(u32, u32)>,
 }
 
 impl FileEntry {
@@ -94,6 +97,7 @@ impl FileEntry {
             permissions: None,
             owner: None,
             group: None,
+            ids: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl FileEntry {
             permissions: metadata.permissions(),
             owner: entry.owner().map(|owner| owner.to_string().into()),
             group: entry.group().map(|group| group.to_string().into()),
+            ids: entry.ids(),
         }
     }
 
@@ -353,6 +358,110 @@ impl ExternalEditor {
     }
 }
 
+/// This computer's folders SFTP starts from, and the one it keeps copies
+/// in. A global, set from the settings like `FileIconStyle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalFolders {
+    /// 默认打开目录 (SFTP › 本地目录), as typed: where the local side of a
+    /// new tab opens. `None` is home.
+    pub start: Option<String>,
+    /// The folder last chosen in the download question, which the next one
+    /// starts from (see `ExplorerPanel::download_target`). `None` until the
+    /// user chooses one.
+    pub download: Option<String>,
+    /// 临时文件夹 (SFTP › 打开文件), as typed: where the copies of remote
+    /// files opened with programs here go, in a folder of ShellRS's own
+    /// inside it (issue #218). `None` is the system's temporary folder.
+    pub temporary: Option<String>,
+}
+
+impl Global for LocalFolders {}
+
+impl LocalFolders {
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+
+    /// Blanks around the typed one dropped, and nothing for nothing.
+    pub fn normalized(self) -> Self {
+        Self {
+            start: self
+                .start
+                .map(|folder| folder.trim().to_string())
+                .filter(|folder| !folder.is_empty()),
+            download: self.download.filter(|folder| !folder.is_empty()),
+            temporary: self
+                .temporary
+                .map(|folder| folder.trim().to_string())
+                .filter(|folder| !folder.is_empty()),
+        }
+    }
+}
+
+/// How tall the transfer queue is, in pixels, as the user last dragged it:
+/// one for the SFTP tabs and one for the right sidebar's 文件, which is
+/// narrower and so wants other room. `None` for the default. A global, set
+/// from the settings like `LocalFolders`; a list opened after a drag starts
+/// at it, the ones open keep theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueHeights {
+    pub tab: Option<f32>,
+    pub sidebar: Option<f32>,
+}
+
+impl Global for QueueHeights {}
+
+impl QueueHeights {
+    /// As tall as a queue may be dragged.
+    pub const RANGE: std::ops::RangeInclusive<f32> = 96.0..=480.0;
+    /// How tall a queue is until it is dragged.
+    pub const DEFAULT: f32 = 180.0;
+
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    /// The height a queue opens at, in a tab or in the sidebar.
+    pub fn height(self, sidebar: bool) -> f32 {
+        let kept = if sidebar { self.sidebar } else { self.tab };
+        kept.unwrap_or(Self::DEFAULT)
+    }
+
+    /// Kept as `height`: whole pixels within the range, nothing for the
+    /// default.
+    pub fn with(mut self, sidebar: bool, height: f32) -> Self {
+        let height = height
+            .is_finite()
+            .then(|| {
+                height
+                    .round()
+                    .clamp(*Self::RANGE.start(), *Self::RANGE.end())
+            })
+            .filter(|height| *height != Self::DEFAULT);
+        if sidebar {
+            self.sidebar = height;
+        } else {
+            self.tab = height;
+        }
+        self
+    }
+
+    /// What is not a height in the range gives the default.
+    pub fn normalized(self) -> Self {
+        let height = |height: Option<f32>| {
+            height
+                .filter(|height| height.is_finite() && Self::RANGE.contains(height))
+                .map(f32::round)
+        };
+        Self {
+            tab: height(self.tab),
+            sidebar: height(self.sidebar),
+        }
+    }
+}
+
 /// 显示隐藏文件: whether the lists show dot files, for each side on its own
 /// (dot files on the server are often wanted, the local home's seldom). A
 /// side's choice holds for every SFTP tab, kept in the settings and set from
@@ -496,6 +605,39 @@ pub fn format_rights(mode: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tab's queue and the sidebar's are kept apart, in whole pixels within
+    /// the range, and the default is kept as nothing.
+    #[test]
+    fn queue_heights_keep_each_place_apart() {
+        let kept = QueueHeights::default().with(false, 279.6);
+        assert_eq!(
+            kept,
+            QueueHeights {
+                tab: Some(280.),
+                sidebar: None
+            }
+        );
+        assert_eq!(kept.height(false), 280.);
+        assert_eq!(kept.height(true), QueueHeights::DEFAULT);
+        let kept = kept.with(true, 900.);
+        assert_eq!(kept.sidebar, Some(480.));
+        assert_eq!(kept.with(false, QueueHeights::DEFAULT).tab, None);
+        assert_eq!(kept.with(false, f32::NAN).tab, None);
+        // From a file edited by hand: what is not in range is the default.
+        let read = QueueHeights {
+            tab: Some(20.),
+            sidebar: Some(240.4),
+        }
+        .normalized();
+        assert_eq!(
+            read,
+            QueueHeights {
+                tab: None,
+                sidebar: Some(240.)
+            }
+        );
+    }
 
     #[test]
     fn format_size_units() {

@@ -3,11 +3,11 @@
 //! an event is a [`Reason`], for whoever shows it to word.
 
 use super::{
-    DirectoryListing, DownloadRequest, FileBytes, FileStamp, PermissionEdit, Reason, RemotePath,
-    TransferAnswer, TransferProgress, TransferQuestion, UploadRequest,
+    DirectoryListing, DownloadRequest, FileBytes, FileStamp, OwnerEdit, PermissionEdit, Reason,
+    RemotePath, TransferAnswer, TransferProgress, TransferQuestion, UploadRequest,
     edit::{ReadFailure, SaveFailure},
 };
-use crate::{ConnectionPrompt, ConnectionPromptReply, HostLogin, Latency, SftpChannel};
+use crate::{ConnectionPrompt, ConnectionPromptReply, HostLogin, Latency, LogEntry, SftpChannel};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
@@ -37,9 +37,28 @@ pub enum RemoteOperation {
     CreateFile {
         path: RemotePath,
     },
-    SetPermissions {
+    /// Create a symbolic link at `path` to `target`, which may be relative
+    /// to the link's folder; fails if the name exists. The target need not
+    /// exist.
+    CreateSymlink {
+        path: RemotePath,
+        target: String,
+    },
+    /// Move items into the folder `into`, keeping their names: a plain
+    /// rename each, which a server refuses across file systems. Stops at
+    /// the first that fails, the ones before it moved; one whose name is
+    /// there already fails without replacing it.
+    Move {
+        paths: Vec<RemotePath>,
+        into: RemotePath,
+    },
+    /// 属性: permission bits and owner and group in one `setstat` per item,
+    /// parents before their children; links are skipped (the request would
+    /// change what they point to) and never followed.
+    SetProperties {
         paths: Vec<RemotePath>,
         edit: PermissionEdit,
+        owner: OwnerEdit,
         recursive: bool,
         add_x_to_dirs: bool,
     },
@@ -55,6 +74,12 @@ pub enum SftpCommand {
     Operate {
         request_id: u64,
         operation: RemoteOperation,
+    },
+    /// The path a path stands for, links resolved, as the server's
+    /// `realpath` has it; answered by `Resolved`.
+    Resolve {
+        request_id: u64,
+        path: RemotePath,
     },
     /// Read a whole text file for the editor; answered by `FileRead`. Runs
     /// alongside listings and transfers, like an operation.
@@ -137,6 +162,9 @@ pub enum EngineEvent {
     },
     Disconnected(Disconnect),
     Prompt(ConnectionPrompt),
+    /// What happened on the way to the host: the server's banner (issue
+    /// #212), the steps of the login. Only a connection of its own sends it.
+    Log(LogEntry),
     Listed {
         request_id: u64,
         result: Result<DirectoryListing, Reason>,
@@ -144,6 +172,10 @@ pub enum EngineEvent {
     Operated {
         request_id: u64,
         result: Result<(), Reason>,
+    },
+    Resolved {
+        request_id: u64,
+        result: Result<RemotePath, Reason>,
     },
     FileRead {
         request_id: u64,

@@ -21,6 +21,7 @@ use crate::{
     },
     kubernetes::KubernetesCommand,
     monitor::MonitorDetail,
+    network::ProxyMode,
     processes::ProcessSort,
     services::ServiceCommand,
     settings::{AssistantApproval, AssistantRunIn},
@@ -53,6 +54,8 @@ gpui_kit::actions!(
         ImportSecureCrt,
         /// Open the import wizard for a JumpServer bastion host's assets.
         ImportJumpServer,
+        /// Open the import dialog for an electerm export's bookmarks.
+        ImportElecterm,
         /// Save every saved SSH host as an OpenSSH config file.
         ExportSshConfig,
         /// Open a new local login-shell terminal.
@@ -102,6 +105,18 @@ gpui_kit::actions!(
         /// 停止录制当前终端: the active terminal's recording ends, its file
         /// whole.
         StopRecordingTerminal,
+        /// 用 XMODEM 发送…: choose a file for the XMODEM receiver the
+        /// active terminal's other end runs, and send it (issue #108).
+        SendWithXmodem,
+        /// 用 YMODEM 发送…: choose files for the YMODEM receiver the active
+        /// terminal's other end runs, and send them.
+        SendWithYmodem,
+        /// 用 XMODEM 接收…: choose the file for what the XMODEM sender the
+        /// active terminal's other end runs sends, and receive it.
+        ReceiveWithXmodem,
+        /// 用 YMODEM 接收…: choose the folder for what the YMODEM sender the
+        /// active terminal's other end runs sends, and receive it.
+        ReceiveWithYmodem,
         /// 复制会话 for the remote terminal in front, from the keyboard.
         DuplicateFrontTerminal,
         /// 打开 SFTP on the host of the SSH terminal in front.
@@ -153,6 +168,8 @@ gpui_kit::actions!(
         /// Read the GPUs and NPUs of the SSH terminal's host again, and go
         /// on reading them after a failure stopped it.
         RefreshGpu,
+        /// 应用 › 网络: open 代理服务器.
+        EditProxyServer,
         /// AI 助手: open 新建模型服务.
         NewAiProvider,
         /// AI 助手: open 设置 › AI 助手, where it is set up and turned on.
@@ -358,6 +375,9 @@ id_actions! {
     SetDefaultAiModel(AiModelChoice);
     /// Use a model in the conversation in front.
     UseAiModel(AiModelChoice);
+    /// 应用 › 网络 › 代理; 手动设置 asks for the server first when there is
+    /// none.
+    SetProxyMode(ProxyMode);
     /// 批准方式 in the settings; asks first before full access.
     SetAssistantApproval(AssistantApproval);
     /// 批准方式 of the conversation in front; asks first before full access.
@@ -400,6 +420,16 @@ id_actions! {
     /// name the machine by.
     CopyHostId(HostId);
 
+    /// Open a terminal connection for each of several hosts; many are
+    /// asked about first.
+    ConnectHosts(Vec<HostId>);
+    /// Copy several hosts' addresses to the clipboard, one a line.
+    CopyHostAddresses(Vec<HostId>);
+    /// Copy several hosts' public ids to the clipboard, one a line.
+    CopyHostIds(Vec<HostId>);
+    /// Ask once, then delete several hosts.
+    DeleteHosts(Vec<HostId>);
+
     /// Open a terminal connection for every host in this group's subtree.
     ConnectGroup(GroupId);
     /// Open the new-host dialog with this group pre-selected.
@@ -416,6 +446,9 @@ id_actions! {
 
     /// Close one remote terminal connection and its tab.
     CloseTerminal(RemoteTerminalId);
+    /// Space in a remote terminal whose connection ended: close its tab,
+    /// which 关闭标签前确认 does not ask about.
+    CloseEndedTerminal(RemoteTerminalId);
     /// Reconnect one remote terminal using the host's latest settings.
     ReconnectTerminal(RemoteTerminalId);
     /// Disconnect one remote terminal, keeping its tab to reconnect from.
@@ -473,6 +506,12 @@ id_actions! {
     /// Show the tab at a position, from 1, in the current tab's group; 9 is
     /// the last, as in browsers.
     SwitchToTab(usize);
+    /// Show one center tab, in whichever group holds it: an item of the
+    /// list of tabs that do not fit their tab bar (#210).
+    ShowTab(CenterTab);
+    /// Open 连接日志 of a remote terminal's or SFTP tab: what its
+    /// connections told on their way (issue #212).
+    ShowConnectionLog(CenterTab);
 
     /// Show a tool in the right sidebar, or hide the sidebar if it is
     /// already showing that tool.
@@ -962,6 +1001,38 @@ pub enum ExplorerCommand {
     CopySelectedPaths {
         remote: bool,
     },
+    /// 复制名称 on a row: the selected rows' names, one per line (issue
+    /// #198).
+    CopySelectedNames {
+        remote: bool,
+    },
+    /// 在新终端中打开 on an SFTP tab: a new terminal tab whose shell starts
+    /// in the folder `path`, the host's on the remote side and this
+    /// computer's on the local one, as WinSCP's 在 PuTTY 中打开. 在终端中打开
+    /// in a remote terminal's 文件: `cd` there in that terminal (issue #198).
+    OpenInTerminal {
+        remote: bool,
+        path: String,
+    },
+    /// 插入路径 in the right sidebar's 文件: `paths` typed into its
+    /// terminal, each one word to the shell, without Enter.
+    InsertPaths {
+        remote: bool,
+        paths: Vec<String>,
+    },
+    /// 转到链接目标: the folder a selected link points to, or the folder of
+    /// the file it points to with that file selected. Remote side only.
+    GoToLinkTarget {
+        remote: bool,
+    },
+    /// 新建 › 符号链接…: name a link and where it points. Remote side only.
+    NewLink {
+        remote: bool,
+    },
+    /// 移动到…: move the selection into another folder. Remote side only.
+    MoveTo {
+        remote: bool,
+    },
     /// Move keyboard focus to a pane's file list.
     FocusPane {
         remote: bool,
@@ -999,6 +1070,16 @@ pub enum ExplorerCommand {
     DownloadPaths {
         paths: Vec<String>,
         target: String,
+    },
+    /// The user chose another folder for a download than the one offered:
+    /// the next downloads start from it.
+    RememberDownloadFolder {
+        path: String,
+    },
+    /// The user dragged the transfer queue to `height` pixels: the next
+    /// queues open at it, in tabs or in the sidebar as this one is.
+    RememberQueueHeight {
+        height: u32,
     },
     /// Put a confirmed upload or download on the transfer queue.
     Enqueue(crate::explorer::TransferJob),

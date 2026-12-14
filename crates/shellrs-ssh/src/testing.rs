@@ -86,8 +86,12 @@ pub struct TestServer {
     pub port: u16,
     seen: Arc<Mutex<Seen>>,
     replies: Replies,
+    banner: Banner,
     task: JoinHandle<()>,
 }
+
+/// What the server sends before the login, if anything.
+type Banner = Arc<Mutex<Option<String>>>;
 
 /// How commands answer, when not by printing themselves.
 type Replies = Arc<Mutex<HashMap<String, ExecReply>>>;
@@ -213,12 +217,14 @@ impl TestServer {
             ..Default::default()
         });
         let replies = Replies::default();
+        let banner = Banner::default();
         let mut server = Listener {
             by,
             directory,
             seen: seen.clone(),
             replies: replies.clone(),
             token,
+            banner: banner.clone(),
         };
         let task = tokio::spawn(async move {
             let _ = server.run_on_socket(config, &listener).await;
@@ -227,6 +233,7 @@ impl TestServer {
             port,
             seen,
             replies,
+            banner,
             task,
         })
     }
@@ -251,6 +258,11 @@ impl TestServer {
     pub fn reply_with(&self, command: &str, reply: ExecReply) {
         lock(&self.replies).insert(command.into(), reply);
     }
+
+    /// From now on the login starts with `banner`.
+    pub fn banner(&self, banner: &str) {
+        *lock(&self.banner) = Some(banner.into());
+    }
 }
 
 impl Drop for TestServer {
@@ -266,6 +278,7 @@ struct Listener {
     replies: Replies,
     /// The only login taken, when the server stands in for koko.
     token: Option<TokenLogin>,
+    banner: Banner,
 }
 
 impl server::Server for Listener {
@@ -278,6 +291,7 @@ impl server::Server for Listener {
             seen: self.seen.clone(),
             replies: self.replies.clone(),
             token: self.token.clone(),
+            banner: self.banner.clone(),
             channels: HashMap::new(),
             shells: HashSet::new(),
             running: HashSet::new(),
@@ -291,6 +305,7 @@ struct Handler {
     seen: Arc<Mutex<Seen>>,
     replies: Replies,
     token: Option<TokenLogin>,
+    banner: Banner,
     channels: HashMap<ChannelId, russh::Channel<server::Msg>>,
     /// The channels running the shell: russh hands every channel's data to
     /// `data`, SFTP's too.
@@ -301,6 +316,10 @@ struct Handler {
 
 impl server::Handler for Handler {
     type Error = anyhow::Error;
+
+    async fn authentication_banner(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(lock(&self.banner).clone())
+    }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> anyhow::Result<server::Auth> {
         lock(&self.seen).sign_ins.push("password");

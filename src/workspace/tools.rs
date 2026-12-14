@@ -143,11 +143,12 @@ impl Workspace {
     }
 
     /// The tools the switch offers for the terminal in front; none without
-    /// one. Those 侧栏功能 leaves on: beside a local terminal 项目 and
-    /// 命令片段; beside an SSH terminal those that work on the host, where an external
-    /// connection (a bastion host's link) and a serial host, which have no
-    /// channel beside the terminal, get only those that run nothing beside
-    /// it.
+    /// one. Those 侧栏功能 leaves on: beside a local terminal 命令片段, 项目
+    /// and 文件, always in that order, however the tools were dragged
+    /// there; beside an SSH terminal, in the order dragged there, those that
+    /// work on the host, where an external connection (a bastion host's
+    /// link) and a serial host, which have no channel beside the terminal,
+    /// get only those that run nothing beside it.
     pub(super) fn offered_tools(&self, cx: &App) -> Vec<ToolKind> {
         let shown = self.settings().read(cx).settings().sidebar_tools;
         match self.sidebar_target(cx) {
@@ -158,7 +159,8 @@ impl Workspace {
                 .collect(),
             Some(SidebarTarget::Remote(terminal)) => {
                 let (os, shell_only) = (terminal.os, terminal.shell_only);
-                ToolKind::ALL
+                shown
+                    .order()
                     .into_iter()
                     .filter(|tool| {
                         !tool.local_only()

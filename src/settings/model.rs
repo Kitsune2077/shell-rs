@@ -1,6 +1,6 @@
 use gpui_kit::component::ThemeMode;
 use gpui_kit::{SharedString, WindowAppearance};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use crate::sync::SyncLocation;
 
@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 use crate::app::{ShortcutOverrides, ToolKind};
 use crate::explorer::{
-    ExternalEditor, FileIconStyle, FileSizeFormat, SftpPaneLayout, ShowHiddenFiles,
+    ExternalEditor, FileIconStyle, FileSizeFormat, LocalFolders, QueueHeights, SftpPaneLayout,
+    ShowHiddenFiles,
 };
 use crate::i18n::t;
+use crate::network::{NetworkSettings, ProxyMode};
 use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::terminal::{
     ClickAction, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightRule,
@@ -80,12 +82,20 @@ pub struct AppSettings {
     pub file_sidebar: FileSidebarSettings,
     /// SFTP → 打开文件 → 外部编辑器.
     pub external_editor: ExternalEditor,
+    /// SFTP → 本地目录, and the folder last chosen for a download, which
+    /// the download question keeps.
+    pub local_folders: LocalFolders,
+    /// How tall the user last dragged the transfer queue, in the tabs and
+    /// in the sidebar's 文件.
+    pub queue_heights: QueueHeights,
     /// 终端 → 通知.
     pub notifications: NotificationSettings,
     /// 关键字高亮.
     pub terminal_highlight: TerminalHighlightSettings,
     /// 应用 → 窗口.
     pub window: WindowSettings,
+    /// 应用 → 网络.
+    pub network: NetworkSettings,
     /// 应用 → 应用锁: zero disables locking after inactivity.
     pub app_lock_idle_minutes: u32,
     /// Keep the external CLI available behind the password gate, if enabled.
@@ -231,6 +241,10 @@ pub struct InterfaceSettings {
     /// and small buttons in them, so the terminal gets more of the window.
     /// Off until the user turns it on.
     pub compact_mode: bool,
+    /// 使用系统标题栏 (issue #196, Linux only): the desktop draws the
+    /// windows' title bars and buttons, ShellRS's title bar a row below.
+    /// Off: ShellRS draws its own frame, in its theme.
+    pub system_title_bar: bool,
 }
 
 impl Default for InterfaceSettings {
@@ -238,6 +252,7 @@ impl Default for InterfaceSettings {
         Self {
             font_size: DEFAULT_INTERFACE_FONT_SIZE,
             compact_mode: false,
+            system_title_bar: false,
         }
     }
 }
@@ -316,24 +331,55 @@ impl Default for FileSidebarSettings {
 /// tool added later comes with its own default, and a key this version does
 /// not know (a newer one's tool) is kept for the version that does. A value
 /// that is not a yes or no is dropped on its own.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct SidebarTools(BTreeMap<String, bool>);
+///
+/// `order` is how the user lined the tools up by dragging them in 侧栏功能,
+/// first to last, kept only while it differs from `ToolKind::ALL`'s, so an
+/// unchanged page writes none and a file from before the feature reads the
+/// same as always.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarTools {
+    tools: BTreeMap<String, bool>,
+    order: Vec<String>,
+}
+
+impl Serialize for SidebarTools {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer
+            .serialize_map(Some(self.tools.len() + usize::from(!self.order.is_empty())))?;
+        for (key, shown) in &self.tools {
+            map.serialize_entry(key, shown)?;
+        }
+        if !self.order.is_empty() {
+            map.serialize_entry("order", &self.order)?;
+        }
+        map.end()
+    }
+}
 
 impl<'de> Deserialize<'de> for SidebarTools {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let values = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        Ok(Self(
-            values
-                .into_iter()
-                .filter_map(|(key, value)| Some((key, value.as_bool()?)))
-                .collect(),
-        ))
+        let mut this = Self::default();
+        for (key, value) in values {
+            if key == "order" {
+                this.order = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool.as_str().map(str::to_owned))
+                    .collect();
+            } else if let Some(shown) = value.as_bool() {
+                this.tools.insert(key, shown);
+            }
+        }
+        Ok(this)
     }
 }
 
 impl SidebarTools {
     pub fn shows(&self, tool: ToolKind) -> bool {
-        self.0
+        self.tools
             .get(tool.key())
             .copied()
             .unwrap_or(tool.shown_by_default())
@@ -342,24 +388,83 @@ impl SidebarTools {
     /// Offer `tool`, or not. Its default is stored as no change.
     pub fn set(&mut self, tool: ToolKind, shown: bool) {
         if shown == tool.shown_by_default() {
-            self.0.remove(tool.key());
+            self.tools.remove(tool.key());
         } else {
-            self.0.insert(tool.key().to_owned(), shown);
+            self.tools.insert(tool.key().to_owned(), shown);
         }
     }
 
-    /// Whether every tool this version knows has its default.
-    pub fn is_default(&self) -> bool {
-        ToolKind::ALL
-            .iter()
-            .all(|tool| self.shows(*tool) == tool.shown_by_default())
+    /// The tools in the order the right sidebar beside a remote terminal
+    /// offers them, first to last: the one the user dragged them into in
+    /// 侧栏功能, or `ToolKind::ALL`'s while they have not. The three beside
+    /// a local terminal keep their own order. A key the order names twice or never costs
+    /// nothing, and a tool it misses comes after the ones it names, in
+    /// `ToolKind::ALL`'s place, so one added later still shows up.
+    pub fn order(&self) -> Vec<ToolKind> {
+        let mut order = Vec::with_capacity(self.order.len());
+        for tool in self.order.iter().filter_map(|key| ToolKind::from_key(key)) {
+            if !order.contains(&tool) {
+                order.push(tool);
+            }
+        }
+        for tool in ToolKind::ALL {
+            if !order.contains(&tool) {
+                order.push(tool);
+            }
+        }
+        order
     }
 
-    /// Every tool this version knows back to its default.
+    /// Move `tool` after `target` when it says so, before it otherwise, and
+    /// to the end of the row the tool is on when there is no target: where a
+    /// drag in 侧栏功能 landed. Dropping a tool on itself, or beside one
+    /// the page does not offer, changes nothing.
+    pub fn move_tool(&mut self, tool: ToolKind, target: Option<(ToolKind, bool)>) {
+        let shown = self.shows(tool);
+        let mut order = self.order();
+        let Some(from) = order.iter().position(|t| *t == tool) else {
+            return;
+        };
+        order.remove(from);
+        let at = match target {
+            Some((target, _)) if target == tool => return,
+            Some((target, after)) => {
+                let Some(ix) = order.iter().position(|t| *t == target) else {
+                    return;
+                };
+                if after { ix + 1 } else { ix }
+            }
+            None => order
+                .iter()
+                .rposition(|t| self.shows(*t) == shown)
+                .map_or(order.len(), |ix| ix + 1),
+        };
+        order.insert(at, tool);
+        if order == ToolKind::ALL {
+            self.order.clear();
+        } else {
+            self.order = order
+                .into_iter()
+                .map(|tool| tool.key().to_owned())
+                .collect();
+        }
+    }
+
+    /// Whether every tool this version knows has its default, in its own
+    /// order too.
+    pub fn is_default(&self) -> bool {
+        self.order.is_empty()
+            && ToolKind::ALL
+                .iter()
+                .all(|tool| self.shows(*tool) == tool.shown_by_default())
+    }
+
+    /// Every tool this version knows back to its default, in its own order.
     pub fn reset(&mut self) {
         for tool in ToolKind::ALL {
-            self.0.remove(tool.key());
+            self.tools.remove(tool.key());
         }
+        self.order.clear();
     }
 }
 
@@ -822,6 +927,8 @@ impl AppSettings {
             .map(|shell| shell.trim().to_string())
             .filter(|shell| !shell.is_empty());
         self.external_editor = self.external_editor.normalized();
+        self.local_folders = self.local_folders.normalized();
+        self.queue_heights = self.queue_heights.normalized();
         self
     }
 }
@@ -878,6 +985,26 @@ pub trait Choice: Copy + PartialEq + 'static {
 
     fn from_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|choice| choice.key() == key)
+    }
+}
+
+impl Choice for ProxyMode {
+    const ALL: &'static [Self] = &[Self::System, Self::Off, Self::Manual];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Off => "off",
+            Self::Manual => "manual",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::System => t!("settings.network.proxy.system"),
+            Self::Off => t!("settings.network.proxy.off"),
+            Self::Manual => t!("settings.network.proxy.manual"),
+        }
     }
 }
 
@@ -1073,6 +1200,7 @@ mod tests {
         check::<TerminalCursorStyle>();
         check::<FileIconStyle>();
         check::<SftpPaneLayout>();
+        check::<ProxyMode>();
         assert_eq!(Appearance::from_key("sepia"), None);
     }
 
@@ -1164,6 +1292,63 @@ mod tests {
         );
     }
 
+    /// 侧栏功能: dragging the icons lines them up, and dragging them back
+    /// to the usual order leaves nothing behind in the file.
+    #[test]
+    fn dragging_the_sidebar_tools_lays_them_out() {
+        let mut tools = SidebarTools::default();
+        assert_eq!(tools.order(), ToolKind::ALL.to_vec());
+
+        // 文件 first, before 命令片段.
+        tools.move_tool(ToolKind::Files, Some((ToolKind::Snippets, false)));
+        assert!(!tools.is_default());
+        assert_eq!(tools.order()[0], ToolKind::Files);
+        assert_eq!(tools.order()[1], ToolKind::Snippets);
+
+        // The order is in the file, first to last.
+        let json = serde_json::to_value(&tools).unwrap();
+        assert_eq!(json["order"][0], "files");
+        assert_eq!(json["order"][1], "snippets");
+        assert_eq!(json["order"][2], "history");
+
+        // Back to the usual order is no change at all.
+        tools.move_tool(ToolKind::Files, Some((ToolKind::History, true)));
+        assert!(tools.is_default());
+        assert_eq!(tools, SidebarTools::default());
+
+        // A drop on the row itself takes the tool to the end of its row.
+        let mut tools = SidebarTools::default();
+        tools.move_tool(ToolKind::Files, None);
+        assert_eq!(tools.order()[0], ToolKind::Snippets);
+        assert_eq!(tools.order()[1], ToolKind::History);
+        assert_eq!(tools.order()[2], ToolKind::Assistant);
+        assert_eq!(
+            tools.order().last(),
+            Some(&ToolKind::Files),
+            "the end of the row it is shown on"
+        );
+
+        // A key the order names twice or not at all costs nothing, one it
+        // names keeps its place, and a tool a newer version offers joins
+        // at its usual place.
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"sidebar_tools":{"order":["files","files","snippets","k8s","gpu"]}}"#,
+        )
+        .unwrap();
+        let mut tools = settings.sidebar_tools;
+        assert_eq!(tools.order()[0], ToolKind::Files);
+        assert_eq!(tools.order()[1], ToolKind::Snippets);
+        assert_eq!(tools.order()[2], ToolKind::Gpu);
+        assert_eq!(
+            tools.order().last(),
+            Some(&ToolKind::Projects),
+            "in ToolKind::ALL's place"
+        );
+
+        tools.reset();
+        assert_eq!(tools, SidebarTools::default());
+    }
+
     /// The sidebar beside local terminals: hidden until opened, by key in
     /// the file, and hidden again for a value it does not know.
     #[test]
@@ -1236,6 +1421,18 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"interface":{"compact_mode":true}}"#).unwrap();
         assert!(settings.interface.compact_mode);
+    }
+
+    /// 使用系统标题栏: ShellRS draws its own frame on a fresh install and
+    /// with settings written before the choice was there.
+    #[test]
+    fn shellrs_draws_its_frame_until_asked_for_the_systems() {
+        assert!(!AppSettings::default().interface.system_title_bar);
+        let settings: AppSettings = serde_json::from_str(r#"{"interface":{}}"#).unwrap();
+        assert!(!settings.interface.system_title_bar);
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"interface":{"system_title_bar":true}}"#).unwrap();
+        assert!(settings.interface.system_title_bar);
     }
 
     /// 最大同时传输数量: three unless the file says otherwise, and never
@@ -1460,6 +1657,10 @@ mod tests {
             TerminalCursorStyle::Block
         );
         assert!(settings.terminal_interaction.cursor_blinking);
+        assert!(
+            settings.terminal_interaction.confirm_close,
+            "asks unless turned off"
+        );
         let settings: AppSettings = serde_json::from_str(
             r#"{"terminal_interaction":{"cursor_style":"underline","cursor_blinking":false}}"#,
         )

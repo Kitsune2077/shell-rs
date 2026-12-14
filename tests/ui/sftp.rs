@@ -3,7 +3,9 @@
 
 use crate::support::*;
 use gpui_kit::AnyWindowHandle;
-use shellrs::app::{CloseExplorer, ExplorerCommand, ExplorerShortcut};
+use shellrs::app::{
+    CenterTab, CloseExplorer, ExplorerCommand, ExplorerShortcut, ShowConnectionLog,
+};
 
 #[gpui_kit::test]
 async fn sftp_button_opens_explorer_and_navigates(cx: &mut TestAppContext) {
@@ -18,13 +20,12 @@ async fn sftp_button_opens_explorer_and_navigates(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        // The active terminal tab's toolbar shows the SFTP button.
-        window.click(("sftp", FIRST_NEW_TERMINAL), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    // 打开 SFTP, from the terminal tab's menu.
+    dispatch_from_workspace(
+        cx,
+        handle,
+        OpenSftpFromTerminal(RemoteTerminalId(FIRST_NEW_TERMINAL)),
+    );
 
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
         window.render_frame(cx);
@@ -221,7 +222,8 @@ async fn sftp_panes_list_winscp_columns_and_open_links_to_directories(cx: &mut T
             ["..", "目录", "链接目录", "文件 乙.txt", "文件 甲.txt"]
         );
         assert_eq!(rows[2].target, Some(FileKind::Dir));
-        assert_eq!(rows[3].owner.as_deref(), Some("root"));
+        assert_eq!(rows[3].owner.as_deref(), Some("www-data"));
+        assert_eq!(rows[4].owner.as_deref(), Some("root"));
     });
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -377,13 +379,14 @@ async fn sftp_lists_show_color_icons_until_monochrome_is_chosen(cx: &mut TestApp
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-2", cx)
     });
+    scroll_to_file_list(cx, handle);
     in_frame(cx, handle, |window, _| {
-        // 传输 first, then 打开文件 and 文件侧栏, then 文件列表 with the
-        // pane order and the icons.
+        // 传输 first, then 本地目录, 打开文件 and 文件侧栏, then 文件列表
+        // with the pane order and the icons.
         let icon_style = dropdown_value(
             window
                 .within("settings")
-                .within("group-3")
+                .within("group-4")
                 .within("item-1")
                 .find("btn")
                 .label(),
@@ -939,6 +942,22 @@ async fn sftp_path_label_opens_ancestors_and_the_open_directory_dialog(cx: &mut 
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("/local/tester/目录\n/local/tester/文件 甲.txt".into())
     );
+    // 复制名称: their names alone, a line each (issue #198).
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::CopySelectedNames { remote: false },
+            )),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("目录\n文件 甲.txt".into())
+    );
 }
 
 #[gpui_kit::test]
@@ -1342,14 +1361,53 @@ async fn the_sftp_tab_bar_shows_the_connection_latency_while_connected(cx: &mut 
     .await;
 }
 
+/// An SFTP tab's menu copies the host's ID right after its address, as a
+/// terminal tab's does.
 #[gpui_kit::test]
-async fn sftp_tab_reconnects_from_its_tab_bar_and_reports_at_the_bottom_left(
+async fn an_sftp_tabs_menu_copies_the_host_id_after_the_address(cx: &mut TestAppContext) {
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    let public_id = workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        store.host(HostId(DB_01)).unwrap().public_id.to_string()
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.right_click(("explorer-tab", SFTP_TAB), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let labels: Vec<_> = (0..)
+            .map_while(|item: usize| {
+                popup
+                    .try_find(item)
+                    .map(|item| item.label().map(str::to_owned))
+            })
+            .collect();
+        let ip = labels
+            .iter()
+            .position(|label| label.as_deref() == Some("复制 IP"))
+            .expect("the menu copies the address");
+        assert_eq!(labels[ip + 1].as_deref(), Some("复制 ID"));
+        popup.click(ip + 1, cx);
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(public_id)
+    );
+}
+
+#[gpui_kit::test]
+async fn sftp_tab_reconnects_from_its_tab_menu_and_reports_at_the_bottom_left(
     cx: &mut TestAppContext,
 ) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand, OpenSftpFromExplorer};
+
     let provider = Arc::new(FakeSftpProvider::default());
     let (handle, workspace) = open_workspace_with_sftp(cx, provider.clone());
     open_test_explorer(cx, handle).await;
-    let reconnect = ("reconnect-sftp", SFTP_TAB);
+    // What the tab menu's 重新连接 dispatches.
+    let reconnect = || ExplorerAction::new(ExplorerId(SFTP_TAB), ExplorerCommand::Reconnect);
     let status_is = |expected: &'static str| {
         move |window: &mut gpui_kit::Window, cx: &mut App| {
             window.render_frame(cx);
@@ -1403,9 +1461,9 @@ async fn sftp_tab_reconnects_from_its_tab_bar_and_reports_at_the_bottom_left(
         // Still there to click: it answers with the offer to reconnect.
         assert!(enabled(&remote.find("refresh")));
         assert_ne!(remote.find("pane-status").label(), Some("连接已断开"));
-        window.click(reconnect, cx);
     })
     .unwrap();
+    dispatch_from_workspace(cx, handle, reconnect());
     cx.wait_for(
         handle.into(),
         Duration::from_secs(2),
@@ -1415,11 +1473,7 @@ async fn sftp_tab_reconnects_from_its_tab_bar_and_reports_at_the_bottom_left(
     assert_eq!(*provider.reconnects.lock().unwrap(), 1);
 
     // Connected, it drops the connection and makes a new one.
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click(reconnect, cx);
-    })
-    .unwrap();
+    dispatch_from_workspace(cx, handle, reconnect());
     cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
         *provider.reconnects.lock().unwrap() == 2
     })
@@ -1432,12 +1486,7 @@ async fn sftp_tab_reconnects_from_its_tab_bar_and_reports_at_the_bottom_left(
     .await;
 
     // 打开 SFTP opens another tab of the same host.
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click(("open-sftp", SFTP_TAB), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    dispatch_from_workspace(cx, handle, OpenSftpFromExplorer(ExplorerId(SFTP_TAB)));
     cx.update(|cx| assert_eq!(workspace.read(cx).explorers_of(HostId(DB_01), cx).len(), 2));
 }
 
@@ -1489,7 +1538,7 @@ async fn local_places_are_read_again_with_each_listing(cx: &mut TestAppContext) 
 async fn sftp_file_commands_confirm_validate_and_send_one_operation(cx: &mut TestAppContext) {
     use shellrs::app::{ExplorerAction, ExplorerCommand};
     use shellrs::explorer::NewEntryKind;
-    use shellrs::sftp::{PermissionEdit, RemoteOperation};
+    use shellrs::sftp::{OwnerEdit, PermissionEdit, RemoteOperation};
     let provider = Arc::new(FakeSftpProvider::default());
     let local = FakeLocalDirectory::default();
     let (handle, workspace) = open_workspace_with_services(cx, provider.clone(), local.clone());
@@ -1646,15 +1695,16 @@ async fn sftp_file_commands_confirm_validate_and_send_one_operation(cx: &mut Tes
     cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
         matches!(
             last_operation(),
-            Some(RemoteOperation::SetPermissions { .. })
+            Some(RemoteOperation::SetProperties { .. })
         ) && idle(cx)
     })
     .await;
     assert_eq!(
         last_operation(),
-        Some(RemoteOperation::SetPermissions {
+        Some(RemoteOperation::SetProperties {
             paths: vec![path("文件 甲.txt")],
             edit: PermissionEdit::new(0o100, 0),
+            owner: OwnerEdit::default(),
             recursive: false,
             add_x_to_dirs: false,
         })
@@ -2327,6 +2377,95 @@ async fn sftp_connecting_shows_under_the_list_without_moving_it(cx: &mut TestApp
         assert_ne!(remote.find("pane-status").label(), Some("正在连接 SFTP…"));
     })
     .unwrap();
+}
+
+/// Issue #212: what the server says before the login, Tailscale's sign-in
+/// link, shows under 正在连接 SFTP… until the connection is up.
+#[gpui_kit::test]
+async fn the_servers_banner_shows_while_sftp_connects(cx: &mut TestAppContext) {
+    let (release, hold) = mpsc::channel();
+    let provider = Arc::new(FakeSftpProvider {
+        hold_connection: Arc::new(Mutex::new(Some(hold))),
+        ..Default::default()
+    });
+    let (handle, _) = open_workspace_with_sftp(cx, provider.clone());
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenExplorer(HostId(DB_01))), cx)
+    });
+    let banner = |jump_host: Option<&str>, text: &str| {
+        SftpEvent::Log(shellrs::connection::LogEntry {
+            at: std::time::SystemTime::now(),
+            jump_host: jump_host.map(str::to_string),
+            event: shellrs::connection::LogEvent::Banner(text.into()),
+        })
+    };
+    let events = provider.events.lock().unwrap()[0].clone();
+    events
+        .send_blocking(banner(Some("bastion"), "Authorized users only."))
+        .unwrap();
+    events
+        .send_blocking(banner(
+            None,
+            "# To authenticate, visit: https://login.tailscale.com/a/1",
+        ))
+        .unwrap();
+    // The tab reads its events on a timer.
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .try_find("connection-banner")
+            .is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let remote = window.within(("remote-pane", SFTP_TAB));
+        assert_eq!(
+            remote.find("list-placeholder").label(),
+            Some("正在连接 SFTP…")
+        );
+        assert_eq!(
+            remote.find("connection-banner").label(),
+            Some(
+                "Authorized users only.\n\n# To authenticate, visit: https://login.tailscale.com/a/1"
+            )
+        );
+    });
+    release.send(()).unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("remote-path").value() == Some("/home/tester")
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let remote = window.within(("remote-pane", SFTP_TAB));
+        assert!(remote.try_find("connection-banner").is_none());
+    });
+    // 连接日志 keeps what was said, at which host.
+    dispatch_from_workspace(
+        cx,
+        handle,
+        ShowConnectionLog(CenterTab::Explorer(ExplorerId(SFTP_TAB))),
+    );
+    let log: Vec<String> = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text = window.find("connection-log").label().unwrap().to_owned();
+            text.lines()
+                .map(|line| line.get(14..).unwrap_or("").to_owned())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        log,
+        [
+            "[跳板 bastion] 服务器的横幅消息：",
+            "    Authorized users only.",
+            "服务器的横幅消息：",
+            "    # To authenticate, visit: https://login.tailscale.com/a/1",
+            "SFTP 已连接",
+        ]
+    );
 }
 
 /// Until a directory has been read the list does not claim to be empty: it
@@ -3121,6 +3260,25 @@ async fn find_files_results_open_their_menu_on_a_right_click(cx: &mut TestAppCon
     .unwrap();
 }
 
+/// Scroll 设置 › SFTP down to 文件列表, its last group, below the window's
+/// fold.
+fn scroll_to_file_list(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+    in_frame(cx, handle, |window, cx| {
+        let position = window.find("local-folder").bounds().center();
+        window.dispatch_event(
+            gpui_kit::ScrollEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+}
+
 /// 设置 › SFTP › 左右分栏顺序 (issue #61): local on the left by default; the
 /// other choice swaps the panes of an open tab at once, each keeping the
 /// width the divider gave it.
@@ -3176,11 +3334,12 @@ async fn sftp_panes_swap_sides_when_remote_left_is_chosen(cx: &mut TestAppContex
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-2", cx)
     });
+    scroll_to_file_list(cx, handle);
     in_frame(cx, handle, |window, _| {
         let pane_layout = dropdown_value(
             window
                 .within("settings")
-                .within("group-3")
+                .within("group-4")
                 .within("item-0")
                 .find("btn")
                 .label(),

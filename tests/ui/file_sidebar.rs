@@ -279,6 +279,368 @@ async fn files_go_down_and_come_back_with_their_terminal(cx: &mut TestAppContext
     assert_eq!(*fixture.sftp.on_terminal.lock().unwrap(), 1);
 }
 
+/// A terminal whose shell ends when `exit` is typed, as one the server
+/// logs out for want of input (`TMOUT`) does, with 文件 beside it.
+async fn open_exiting(cx: &mut TestAppContext) -> Fixture {
+    let fixture = open_with(
+        cx,
+        FakeSftpProvider::default(),
+        FakeTerminalFactory {
+            behavior: FakeBehavior::Exits,
+            ..FakeTerminalFactory::default()
+        },
+    );
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    fixture
+}
+
+/// Upload a file from 文件, which the fake engine starts and leaves
+/// running.
+async fn upload(cx: &mut TestAppContext, fixture: &Fixture) {
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(FILES),
+                ExplorerCommand::UploadPaths {
+                    paths: vec!["/local/tester/big.iso".into()],
+                    target: "/home/tester".into(),
+                },
+            )),
+            cx,
+        )
+    });
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.click("upload-confirm", cx)
+    });
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find("transfer-status").is_some()
+        },
+    )
+    .await;
+}
+
+/// The shell ends; until the terminal knows.
+async fn exit_shell(cx: &mut TestAppContext, fixture: &Fixture) {
+    cx.update(|cx| {
+        let panel = fixture
+            .workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+            .unwrap()
+            .clone();
+        let view = panel.read(cx).terminal().clone();
+        view.update(cx, |view, cx| view.enter_command("exit", true, false, cx))
+            .unwrap();
+    });
+    let workspace = fixture.workspace.clone();
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        move |window, cx| {
+            window.render_frame(cx);
+            matches!(
+                workspace
+                    .read(cx)
+                    .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+                    .unwrap()
+                    .read(cx)
+                    .lifecycle(cx),
+                TerminalLifecycle::Exited { .. }
+            )
+        },
+    )
+    .await;
+    settle(cx);
+}
+
+/// The fake engine ends the running batch, as the real one says.
+fn finish_batch(fixture: &Fixture) {
+    use shellrs::sftp::{TransferPhase, TransferProgress};
+    let events = fixture.sftp.events.lock().unwrap()[0].clone();
+    events
+        .send_blocking(SftpEvent::Progress(TransferProgress::new(
+            TransferPhase::Completed,
+        )))
+        .unwrap();
+    events.send_blocking(SftpEvent::Idle).unwrap();
+}
+
+fn shows_after_shell(cx: &mut TestAppContext, fixture: &Fixture) -> bool {
+    in_frame(cx, fixture.handle, |window, _| {
+        window.try_find(("queue-after-shell", FILES)).is_some()
+    })
+}
+
+/// The server ending the shell (`TMOUT`) leaves 文件's transfer to run to
+/// its end on the connection, which goes after it (issue #209).
+#[gpui_kit::test]
+async fn files_finish_their_transfers_when_the_shell_exits(cx: &mut TestAppContext) {
+    let fixture = open_exiting(cx).await;
+    upload(cx, &fixture).await;
+    exit_shell(cx, &fixture).await;
+
+    // Still connected, the batch running, and the queue says why.
+    assert_eq!(state(&fixture, cx), Some(ConnectionState::Connected));
+    assert!(shows_after_shell(cx, &fixture));
+    cx.update(|cx| {
+        let panel = sidebar(&fixture, INITIAL_WEB_TERMINAL, cx).unwrap();
+        assert!(panel.read(cx).is_transferring());
+    });
+
+    finish_batch(&fixture);
+    wait_for_state(cx, &fixture, ConnectionState::Disconnected).await;
+    assert!(!shows_after_shell(cx, &fixture));
+    // Nothing opened on a connection the terminal no longer has.
+    assert_eq!(fixture.terminals.sftp_opens(), [1]);
+    assert_eq!(*fixture.sftp.reconnects.lock().unwrap(), 0);
+}
+
+/// Connecting the terminal again meanwhile does not cut the transfer off:
+/// 文件 goes over to the new connection once it is done.
+#[gpui_kit::test]
+async fn files_move_to_the_terminals_new_connection_after_their_transfers(cx: &mut TestAppContext) {
+    let fixture = open_exiting(cx).await;
+    upload(cx, &fixture).await;
+    exit_shell(cx, &fixture).await;
+
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ReconnectTerminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))),
+            cx,
+        )
+    });
+    let workspace = fixture.workspace.clone();
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        move |window, cx| {
+            window.render_frame(cx);
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+                .unwrap()
+                .read(cx)
+                .lifecycle(cx)
+                == TerminalLifecycle::Running
+        },
+    )
+    .await;
+    settle(cx);
+    // The batch runs on where it was; the queue no longer says it ends.
+    assert_eq!(state(&fixture, cx), Some(ConnectionState::Connected));
+    assert!(!shows_after_shell(cx, &fixture));
+    assert_eq!(fixture.terminals.sftp_opens(), [1]);
+    assert_eq!(*fixture.sftp.reconnects.lock().unwrap(), 0);
+
+    finish_batch(&fixture);
+    // Runs count across terminals: staging-api's was the second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fixture.terminals.sftp_opens() != [1, 3] && std::time::Instant::now() < deadline {
+        settle(cx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fixture.terminals.sftp_opens(), [1, 3]);
+    wait_for_state(cx, &fixture, ConnectionState::Connected).await;
+    assert_eq!(*fixture.sftp.reconnects.lock().unwrap(), 1);
+}
+
+/// With nothing to transfer, 文件 lets the connection go with the shell.
+#[gpui_kit::test]
+async fn idle_files_disconnect_when_the_shell_exits(cx: &mut TestAppContext) {
+    let fixture = open_exiting(cx).await;
+    exit_shell(cx, &fixture).await;
+    wait_for_state(cx, &fixture, ConnectionState::Disconnected).await;
+    assert!(!shows_after_shell(cx, &fixture));
+}
+
+/// What 文件's queue shows of the running batch, as the engine says it.
+fn send_progress(fixture: &Fixture, progress: shellrs::sftp::TransferProgress) {
+    fixture.sftp.events.lock().unwrap()[0]
+        .send_blocking(SftpEvent::Progress(progress))
+        .unwrap();
+}
+
+async fn wait_for_label(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+    id: impl Into<ElementId>,
+    wanted: &'static str,
+) {
+    let id = id.into();
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        move |window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(id.clone())
+                .is_some_and(|element| element.label() == Some(wanted))
+        },
+    )
+    .await;
+}
+
+fn file_status(source: &str) -> ElementId {
+    ElementId::Name(format!("queue-file-status:{source}").into())
+}
+
+/// Several files move at once, up to 最大同时传输数量: the narrow queue
+/// gives each a line with a bar of its own beneath the batch, the one going
+/// longest first, and says how much of the batch has gone, all within the
+/// sidebar (issue #209 asked for a bar for each file).
+#[gpui_kit::test]
+async fn files_show_a_bar_for_each_file_in_flight(cx: &mut TestAppContext) {
+    use shellrs::sftp::{FileProgress, TransferPhase, TransferProgress};
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    upload(cx, &fixture).await;
+    let file = |name: &str, bytes| {
+        FileProgress::new(
+            format!("/local/tester/{name}"),
+            format!("/home/tester/{name}"),
+            bytes,
+            400,
+        )
+    };
+    send_progress(
+        &fixture,
+        TransferProgress::new(TransferPhase::Transferring)
+            .with_bytes(300, 1200)
+            .with_files(vec![
+                file("a.iso", 100),
+                file("b.iso", 200),
+                file("c.iso", 0),
+            ]),
+    );
+    wait_for_label(cx, &fixture, "transfer-status", "25%").await;
+    in_frame(cx, fixture.handle, |window, _| {
+        let edge = window
+            .find(("tool-sidebar", INITIAL_WEB_TERMINAL))
+            .bounds()
+            .right();
+        let mut above = None;
+        for (name, done) in [("a.iso", "25%"), ("b.iso", "50%"), ("c.iso", "0%")] {
+            let source = format!("/local/tester/{name}");
+            let status = window.find(file_status(&source));
+            assert_eq!(status.label(), Some(done), "{name}");
+            assert!(status.bounds().right() <= edge, "{name}");
+            let row = window
+                .find(ElementId::Name(format!("queue-file:{source}").into()))
+                .bounds();
+            assert!(above.is_none_or(
+                |above: gpui_kit::Bounds<gpui_kit::Pixels>| above.bottom() <= row.top()
+            ));
+            above = Some(row);
+        }
+        assert_eq!(
+            window.find(("queue-stats", 1u64)).label(),
+            Some("300 B / 1.2 KB")
+        );
+    });
+
+    // One left in flight: the others' lines go.
+    send_progress(
+        &fixture,
+        TransferProgress::new(TransferPhase::Transferring)
+            .with_bytes(1000, 1200)
+            .with_items(3)
+            .with_files(vec![file("c.iso", 200)]),
+    );
+    wait_for_label(cx, &fixture, file_status("/local/tester/c.iso"), "50%").await;
+    in_frame(cx, fixture.handle, |window, _| {
+        assert!(
+            window
+                .try_find(file_status("/local/tester/a.iso"))
+                .is_none()
+        );
+    });
+
+    // Done: no file lines, no bar.
+    finish_batch(&fixture);
+    wait_for_label(cx, &fixture, ("queue-entry", 1u64), "已完成").await;
+    in_frame(cx, fixture.handle, |window, _| {
+        assert!(
+            window
+                .try_find(file_status("/local/tester/c.iso"))
+                .is_none()
+        );
+        assert!(window.try_find(("queue-bar", 1u64)).is_none());
+        assert!(window.try_find(("queue-stats", 1u64)).is_none());
+    });
+}
+
+/// A batch of one file is that file: no line of its own beneath it.
+#[gpui_kit::test]
+async fn files_show_no_file_line_for_a_batch_of_one(cx: &mut TestAppContext) {
+    use shellrs::sftp::{TransferPhase, TransferProgress};
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    upload(cx, &fixture).await;
+    send_progress(
+        &fixture,
+        TransferProgress::new(TransferPhase::Transferring)
+            .with_bytes(100, 400)
+            .with_current("/local/tester/big.iso", "/home/tester/big.iso", 100, 400),
+    );
+    wait_for_label(cx, &fixture, "transfer-status", "25%").await;
+    in_frame(cx, fixture.handle, |window, _| {
+        assert!(window.try_find(("queue-bar", 1u64)).is_some());
+        assert!(
+            window
+                .try_find(file_status("/local/tester/big.iso"))
+                .is_none()
+        );
+    });
+}
+
+/// Beside the batch's name the status is a word; why it reconnects goes on
+/// a line of its own rather than off the sidebar's edge.
+#[gpui_kit::test]
+async fn files_say_why_a_batch_reconnects_beneath_it(cx: &mut TestAppContext) {
+    use shellrs::sftp::{TransferPhase, TransferProgress};
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    upload(cx, &fixture).await;
+    send_progress(
+        &fixture,
+        TransferProgress::new(TransferPhase::Reconnecting)
+            .with_note(anyhow::anyhow!("connection reset").into()),
+    );
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find(("queue-note", 1u64)).is_some()
+        },
+    )
+    .await;
+    in_frame(cx, fixture.handle, |window, _| {
+        let edge = window
+            .find(("tool-sidebar", INITIAL_WEB_TERMINAL))
+            .bounds()
+            .right();
+        let note = window.find(("queue-note", 1u64));
+        assert!(
+            note.label()
+                .is_some_and(|note| note.contains("connection reset"))
+        );
+        assert!(note.bounds().right() <= edge);
+        let status = window.find("transfer-status");
+        // The whole status for assistive technology, a word on the screen.
+        assert!(
+            status
+                .label()
+                .is_some_and(|status| status.contains("connection reset"))
+        );
+        assert!(status.bounds().right() <= edge);
+    });
+}
+
 #[gpui_kit::test]
 async fn closing_a_terminal_whose_files_download_asks_first(cx: &mut TestAppContext) {
     let fixture = open(cx, FakeSftpProvider::default());
@@ -799,4 +1161,184 @@ async fn with_the_setting_off_files_neither_asks_nor_follows_until_switched_on(
     in_frame(cx, fixture.handle, |window, _| {
         assert!(window.try_find("ok").is_none());
     });
+}
+
+/// Turn the test's clock a quarter of a look at the copies at a time, the
+/// fake server's thread catching up by the wall clock, until `done`.
+async fn until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    use shellrs::explorer::LOOK_EVERY;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        cx.executor().advance_clock(LOOK_EVERY / 4);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("it never came");
+}
+
+/// Through the workspace's focus, as the app's menus and dialogs send.
+fn dispatch(cx: &mut TestAppContext, fixture: &Fixture, action: Box<dyn gpui_kit::Action>) {
+    use gpui_kit::Focusable as _;
+    let workspace = fixture.workspace.clone();
+    in_frame(cx, fixture.handle, move |window, cx| {
+        let focus = workspace.read(cx).focus_handle(cx);
+        focus.dispatch_action(action.as_ref(), window, cx)
+    });
+}
+
+/// Remote files open with programs here from 文件 too, as from an SFTP
+/// tab (issue #218), and each save goes back on the terminal's connection.
+/// While the window is away the system tells what a copy needs, and a click
+/// comes back to the terminal; closing the terminal, alone or with other
+/// tabs, asks about a save not on the server yet.
+#[gpui_kit::test]
+async fn files_open_remote_files_with_programs_as_sftp_tabs_do(cx: &mut TestAppContext) {
+    use shellrs::app::{CenterTab, CloseScope, CloseTabs, NewLocalTerminal};
+
+    let fixture = open(
+        cx,
+        FakeSftpProvider::with_files(&[(REMOTE_FILE, b"text\n")]),
+    );
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    let settings = cx.update(|cx| fixture.workspace.read(cx).settings().clone());
+    cx.update(|cx| {
+        settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| settings.external_editor.command = Some("code".into()),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+
+    // The file's menu has both commands.
+    in_frame(cx, fixture.handle, |window, cx| {
+        window
+            .within(("remote-pane", FILES))
+            .right_click("name:文件 甲.txt", cx)
+    });
+    let items = in_frame(cx, fixture.handle, |window, _| {
+        let popup = window.within("popup-menu");
+        (0..40_usize)
+            .filter_map(|ix| popup.try_find(ix)?.label().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    for item in ["用外部编辑器编辑", "用默认程序打开"] {
+        assert!(items.iter().any(|label| label == item), "{items:?}");
+    }
+    in_frame(cx, fixture.handle, |window, cx| window.press("escape", cx));
+
+    dispatch(
+        cx,
+        &fixture,
+        Box::new(ExplorerAction::new(
+            ExplorerId(FILES),
+            ExplorerCommand::EditExternally {
+                remote: true,
+                path: Some(REMOTE_FILE.into()),
+            },
+        )),
+    );
+    until(cx, |_| !fixture.local.opened().is_empty()).await;
+    let (copy, with) = fixture.local.opened()[0].clone();
+    assert_eq!(with, OpenWith::Editor("code".into()));
+    assert_eq!(copy.file_name().unwrap(), "文件 甲.txt");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"text\n");
+    // Copied on the terminal's own connection: no login of its own.
+    assert_eq!(*fixture.sftp.on_terminal.lock().unwrap(), 1);
+    assert!(fixture.sftp.remembered.lock().unwrap().is_empty());
+
+    // Saved: written back.
+    std::fs::write(&copy, b"text 2\n").unwrap();
+    until(cx, |_| fixture.sftp.file(REMOTE_FILE) == b"text 2\n").await;
+
+    // Away in the program, another tab in front: someone changed the file
+    // on the server, so the next save waits on a question, which the
+    // system tells of, and a click comes back to the terminal.
+    dispatch(cx, &fixture, Box::new(NewLocalTerminal));
+    assert!(matches!(
+        cx.update(|cx| fixture.workspace.read(cx).active_tab()),
+        Some(CenterTab::LocalTerminal(_))
+    ));
+    gpui_kit::VisualTestContext::from_window(fixture.handle.into(), cx).deactivate_window();
+    fixture.sftp.change_file(REMOTE_FILE, b"theirs\n");
+    std::fs::write(&copy, b"text 3\n").unwrap();
+    until(cx, |cx| !cx.shown_system_notifications().is_empty()).await;
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown[0].tag.as_ref(), "sftp:1:/home/tester/文件 甲.txt");
+    assert_eq!(
+        shown[0].title.as_ref(),
+        "web-01：“文件 甲.txt”在服务器上已被修改"
+    );
+    cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse {
+        tag: shown[0].tag.clone(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| fixture.workspace.read(cx).active_tab()),
+        Some(CenterTab::Terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL)))
+    );
+    // Not overwritten: the save is not on the server.
+    wait_for(cx, fixture.handle, "cancel").await;
+    in_frame(cx, fixture.handle, |window, cx| window.click("cancel", cx));
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find("cancel").is_none()
+        },
+    )
+    .await;
+    assert_eq!(fixture.sftp.file(REMOTE_FILE), b"theirs\n");
+
+    // Closing every tab asks once about it (关闭标签前确认 is off here),
+    // before any closes: 取消 keeps them all, the copy too.
+    dispatch(
+        cx,
+        &fixture,
+        Box::new(CloseTabs {
+            tab: CenterTab::Terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL)),
+            scope: CloseScope::All,
+        }),
+    );
+    wait_for(cx, fixture.handle, "ok").await;
+    in_frame(cx, fixture.handle, |window, cx| window.click("cancel", cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let workspace = fixture.workspace.read(cx);
+        assert!(sidebar(&fixture, INITIAL_WEB_TERMINAL, cx).is_some());
+        assert!(
+            workspace
+                .remote_terminal(RemoteTerminalId(INITIAL_STAGING_TERMINAL))
+                .is_some()
+        );
+        assert!(workspace.local_terminal(LocalTerminalId(1)).is_some());
+    });
+    assert!(copy.exists());
+
+    // Closing the terminal alone asks too; then the copy goes with it.
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(2),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find("ok").is_none()
+        },
+    )
+    .await;
+    dispatch(
+        cx,
+        &fixture,
+        Box::new(CloseTerminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))),
+    );
+    wait_for(cx, fixture.handle, "ok").await;
+    in_frame(cx, fixture.handle, |window, cx| window.click("ok", cx));
+    cx.run_until_parked();
+    assert!(cx.update(|cx| sidebar(&fixture, INITIAL_WEB_TERMINAL, cx).is_none()));
+    assert!(!copy.parent().unwrap().exists());
 }

@@ -162,6 +162,7 @@ impl SftpTransport for FakeSftpTransport {
                         "/empty" => Ok(DirectoryListing::new("/empty", vec![])),
                         "/dotfiles" => Ok(dotfiles_listing()),
                         "/gbk" => Ok(gbk_listing()),
+                        "/links" => Ok(links_listing()),
                         // The files put there, as `with_files` gave them.
                         "/pictures" => Ok(files_listing(&self.files, "/pictures")),
                         // A tree to search: the files put under it, and the
@@ -197,6 +198,15 @@ impl SftpTransport for FakeSftpTransport {
                             Ok(())
                         },
                     })?;
+                }
+                // `/links`' links, as the server's realpath has them.
+                SftpCommand::Resolve { request_id, path } => {
+                    let result = match path.as_str() {
+                        "/links/到目录" => Ok(RemotePath::new("/srv/真实目录")?),
+                        "/links/到文件" => Ok(RemotePath::new("/srv/真实/说明.txt")?),
+                        _ => Err("没有那个文件或目录".into()),
+                    };
+                    events.send_blocking(SftpEvent::Resolved { request_id, result })?;
                 }
                 SftpCommand::ReadFile { request_id, path } => {
                     self.reads.lock().unwrap().push(path.to_string());
@@ -396,6 +406,9 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
             "/local/tester/Downloads".into()
         }
     }
+    fn is_dir(&self, path: &std::path::Path) -> bool {
+        !self.missing.lock().unwrap().contains(path)
+    }
     fn list(&self, path: &std::path::Path) -> anyhow::Result<DirectoryListing> {
         self.listed.lock().unwrap().push(path.to_path_buf());
         if self.missing.lock().unwrap().contains(path) {
@@ -469,7 +482,12 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
             .push((path.to_path_buf(), with.clone()));
         Ok(())
     }
-    fn external_copies(&self) -> std::path::PathBuf {
+    /// In 临时文件夹 when the test names one, else a folder of the fake's
+    /// own.
+    fn external_copies(&self, temporary: Option<&std::path::Path>) -> std::path::PathBuf {
+        if let Some(temporary) = temporary {
+            return temporary.join("ShellRS-open-test");
+        }
         self.copies
             .lock()
             .unwrap()
@@ -597,6 +615,25 @@ fn gbk_listing() -> DirectoryListing {
     )
 }
 
+/// `/links`: a link to a folder, one to a file, and one to nothing.
+pub fn links_listing() -> DirectoryListing {
+    let link = |name: &str, target: Option<EntryKind>| {
+        DirectoryEntry::new(
+            name,
+            FileMetadata::new(EntryKind::Symlink, 9, Some(300), Some(0o120_777)),
+        )
+        .with_target_kind(target)
+    };
+    DirectoryListing::new(
+        "/links",
+        vec![
+            link("到目录", Some(EntryKind::Directory)),
+            link("到文件", Some(EntryKind::File)),
+            link("断开", None),
+        ],
+    )
+}
+
 pub fn fake_listing(path: &str) -> DirectoryListing {
     DirectoryListing::new(
         path,
@@ -620,7 +657,16 @@ pub fn fake_listing(path: &str) -> DirectoryListing {
             .with_target_kind(Some(EntryKind::Directory)),
         ]
         .into_iter()
-        .map(|entry| entry.with_owner(Some("root".into()), Some("wheel".into())))
+        .map(|entry| {
+            let (owner, group, ids) = if entry.name() == "文件 乙.txt" {
+                ("www-data", "www-data", (33, 33))
+            } else {
+                ("root", "wheel", (0, 0))
+            };
+            entry
+                .with_owner(Some(owner.into()), Some(group.into()))
+                .with_ids(Some(ids))
+        })
         .collect(),
     )
 }

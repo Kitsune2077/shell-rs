@@ -4,7 +4,8 @@ use super::{
     file_listing::{ListPlaceholder, ListingContext, MenuHit, accept_drops, offer_drop},
     marquee::{self, ListMarquee, MarqueeList},
     pane_menu::{
-        PaneMenuState, bookmark_menu, directory_menu, item_menu, new_menu, size_format_menu,
+        PaneMenuState, TerminalItems, bookmark_menu, directory_menu, item_menu, new_menu,
+        size_format_menu,
     },
     path_ancestors,
 };
@@ -200,6 +201,9 @@ pub struct FilePane {
     /// list is an empty directory.
     listed: bool,
     connection: ConnectionState,
+    /// What the server said before the login, shown under 正在连接 SFTP…
+    /// while it connects: a notice, or the link it waits on (issue #212).
+    banner: Option<SharedString>,
     transfer_enabled: bool,
     /// The right sidebar's remote pane: a narrow list, no 目录列表 or 查找,
     /// an upload button of its own (no local pane to upload from), and what
@@ -215,6 +219,9 @@ pub struct FilePane {
     /// The local terminal's 文件: this computer's folders alone, with no
     /// other side to transfer to and no host to keep bookmarks for.
     alone: bool,
+    /// A remote pane on a Windows host: its folders are no place for a
+    /// `cd` typed for a Unix shell, so the menus offer no terminal.
+    windows_host: bool,
     /// A file operation on this pane is running.
     busy: bool,
     store: Entity<HostStore>,
@@ -312,11 +319,13 @@ impl FilePane {
             } else {
                 ConnectionState::Connecting
             },
+            banner: None,
             transfer_enabled: false,
             compact: false,
             follow: None,
             sync_browsing: None,
             alone: false,
+            windows_host: false,
             busy: false,
             store,
             dispatch,
@@ -427,6 +436,14 @@ impl FilePane {
     pub fn child_path_of(&self, name: &str) -> String {
         child_path(&self.path, name, self.is_remote())
     }
+    /// A row's full path, as 复制路径 copies it: `..`'s is the folder above.
+    pub fn entry_path(&self, entry: &FileEntry) -> String {
+        if entry.is_parent() {
+            self.parent_path()
+        } else {
+            self.child_path_of(&entry.name)
+        }
+    }
     /// Where opening `entry` goes: a Windows shortcut's target, else the
     /// item itself.
     pub fn open_path_of(&self, entry: &FileEntry) -> String {
@@ -480,6 +497,21 @@ impl FilePane {
         self.sync_listing(cx);
         cx.notify();
     }
+    /// Show `banner` below what the server said before it, if anything:
+    /// a jump host's, then the host's.
+    pub fn add_banner(&mut self, banner: &str, cx: &mut Context<Self>) {
+        self.banner = Some(match &self.banner {
+            Some(before) => format!("{before}\n\n{banner}").into(),
+            None => banner.to_string().into(),
+        });
+        self.sync_listing(cx);
+    }
+    /// Forget what the server said, as a new connection starts.
+    pub fn clear_banner(&mut self, cx: &mut Context<Self>) {
+        if self.banner.take().is_some() {
+            self.sync_listing(cx);
+        }
+    }
     /// 同步浏览 as the tab has it, for the switch in the toolbar.
     pub fn set_sync_browsing(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.sync_browsing != Some(on) {
@@ -527,6 +559,10 @@ impl FilePane {
         });
         cx.notify();
     }
+    /// A pane of a Windows host's; see `windows_host`.
+    pub(super) fn set_windows_host(&mut self) {
+        self.windows_host = true;
+    }
     /// The local terminal's 文件; see `alone`.
     pub(super) fn is_alone(&self) -> bool {
         self.alone
@@ -552,6 +588,7 @@ impl FilePane {
             menu_hit: self.menu_hit.clone(),
             geometry: self.marquee.geometry.clone(),
             placeholder: self.placeholder(self.table.read(cx).delegate().hidden_count()),
+            banner: self.banner.clone(),
         };
         self.table.update(cx, |table, cx| {
             table.delegate_mut().configure(context);
@@ -911,13 +948,43 @@ impl FilePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.load_local_or(path, None, intent, provider, window, cx)
+    }
+    /// The first load of a tab's local side: the folder the settings name
+    /// (`~` and relative paths go from home), or home when they name none
+    /// or it cannot be read, such as one on a drive that is unplugged.
+    pub fn load_local_start(
+        &mut self,
+        start: Option<String>,
+        provider: SharedLocalDirectoryProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let home = self.home.clone();
+        let (path, otherwise) = match start {
+            Some(start) => (self.expanded_path(&start), Some(home)),
+            None => (home, None),
+        };
+        self.load_local_or(path, otherwise, LoadIntent::Reload, provider, window, cx);
+    }
+    fn load_local_or(
+        &mut self,
+        path: String,
+        otherwise: Option<String>,
+        intent: LoadIntent,
+        provider: SharedLocalDirectoryProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.begin_load(intent, cx);
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let (result, places) = cx
                 .background_spawn(async move {
-                    let result = provider
-                        .list(&PathBuf::from(path))
-                        .map_err(|e| t!("explorer.list.read_failed", error = e).to_string());
+                    let result = match (provider.list(&PathBuf::from(path)), otherwise) {
+                        (Err(_), Some(otherwise)) => provider.list(&PathBuf::from(otherwise)),
+                        (result, _) => result,
+                    }
+                    .map_err(|e| t!("explorer.list.read_failed", error = e).to_string());
                     let places = provider
                         .places()
                         .into_iter()
@@ -956,7 +1023,6 @@ impl FilePane {
                 }
                 _ => None,
             },
-            opens_with_programs: !self.is_remote() || !self.compact,
             external_editor: ExternalEditor::current(cx).command.is_some(),
             targets,
             can_go_up: self.parent_path() != self.path,
@@ -970,6 +1036,24 @@ impl FilePane {
             show_hidden: ShowHiddenFiles::get(self.side, cx),
             finds: self.is_remote() && !self.compact,
             alone: self.alone,
+            terminal: if self.windows_host {
+                TerminalItems::Unavailable
+            } else if self.alone {
+                TerminalItems::InsertOnly
+            } else if self.compact {
+                TerminalItems::Beside
+            } else {
+                TerminalItems::NewTab
+            },
+            target_paths: entries.iter().map(|entry| self.entry_path(entry)).collect(),
+            folder: match entries.as_slice() {
+                [entry] if entry.is_parent() => Some(self.parent_path()),
+                [entry] if entry.is_dir() => Some(self.open_path_of(entry)),
+                _ => None,
+            },
+            link: self.is_remote()
+                && matches!(entries.as_slice(), [entry] if entry.is_link() && entry.target.is_some()),
+            parent_selected: entries.iter().any(FileEntry::is_parent),
         }
     }
 }

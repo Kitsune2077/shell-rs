@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use gpui_kit::component::{
     Icon, IconName, Sizable as _, WindowExt as _,
-    button::Button,
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     menu::PopupMenu,
     notification::Notification,
@@ -12,29 +11,38 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    CatalogIcon, CenterTab, CloseTerminal, CopyHostAddress, CopyHostId, DisconnectTerminal,
-    DuplicateTerminal, EditHost, OpenSftpFromTerminal, ReconnectTerminal, RenameTerminal,
-    RevealHost, SendBreak,
+    CatalogIcon, CenterTab, CloseEndedTerminal, CloseTerminal, CopyHostAddress, CopyHostId,
+    DisconnectTerminal, DuplicateTerminal, EditHost, OpenSftpFromTerminal, ReconnectTerminal,
+    RenameTerminal, RevealHost, SendBreak, ShowConnectionLog,
 };
 use crate::connection::{ConnectionPrompt, ConnectionPromptReply, RememberedSecrets};
 use crate::host::{ConnectionState, Host, HostConnection, HostId, HostOs, HostStore, ProtocolKind};
 use crate::i18n::t;
-use crate::shared::{ClosableTabTitle, HostMark, LatencyLabel, RenamableTab, close_tab_items};
+use crate::shared::{
+    ClosableTabTitle, ConnectionLog, HostMark, LatencyLabel, RenamableTab, close_tab_items,
+    tab_bar_suffix,
+};
 
 use super::{
     HostTerminalTransports, RemoteTerminalId, ReportedDirectory, TerminalEvent, TerminalLifecycle,
-    TerminalMenuItems, TerminalNotice, TerminalStatus, TerminalView, ZmodemDirection, ZmodemReply,
-    in_charset, typing_on_login,
+    TerminalMenuItems, TerminalNotice, TerminalStatus, TerminalView, TransferDirection,
+    ZmodemReply, in_charset, typing_on_login,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalPanelEvent {
     Input(RemoteTerminalId, super::TerminalInputEvent),
+    /// The user copied from the terminal: how many characters.
+    Copied(usize),
     Activated(RemoteTerminalId, HostId),
     Closed(RemoteTerminalId, HostId),
     StatusChanged(RemoteTerminalId, HostId),
     /// Connected, again after each reconnection.
     Connected(RemoteTerminalId, HostId),
+    /// The shell ended on its own (see [`TerminalEvent::Exited`]): the
+    /// right sidebar's 文件 lets go of the connection once its transfers
+    /// are done.
+    ShellExited(RemoteTerminalId),
     PromptRequested(RemoteTerminalId, HostId, ConnectionPrompt),
     HostOsDetected(HostId, HostOs),
     /// The connection failed on a server of old algorithms only, which the
@@ -46,7 +54,7 @@ pub enum TerminalPanelEvent {
     DirectoryChanged(RemoteTerminalId, ReportedDirectory),
     /// `rz` or `sz` started: the user chooses, and the answer goes to
     /// [`TerminalPanel::zmodem_reply`].
-    ZmodemAsk(RemoteTerminalId, ZmodemDirection),
+    ZmodemAsk(RemoteTerminalId, TransferDirection),
     /// Files dropped on the terminal, for [`TerminalPanel::upload_dropped`].
     FilesDropped(RemoteTerminalId, Vec<PathBuf>),
 }
@@ -91,6 +99,31 @@ pub(crate) struct TerminalCopy {
     external: bool,
     title: Option<SharedString>,
     directory: Option<ReportedDirectory>,
+}
+
+impl TerminalCopy {
+    /// A new terminal of the host whose shell starts in `folder`, with what
+    /// another tab's connection was typed: 在新终端中打开 on an SFTP tab
+    /// (issue #198). `None` once the host is gone.
+    pub(crate) fn in_folder(
+        store: &HostStore,
+        host_id: HostId,
+        remembered: RememberedSecrets,
+        folder: String,
+    ) -> Option<Self> {
+        let host = store.host(host_id)?.clone();
+        Some(Self {
+            connection: store.connection_of(&host),
+            external: store.is_external(host_id),
+            host,
+            remembered,
+            title: None,
+            directory: Some(ReportedDirectory {
+                host: None,
+                path: folder,
+            }),
+        })
+    }
 }
 
 impl TerminalPanel {
@@ -191,7 +224,7 @@ impl TerminalPanel {
                 host.address_is_ip(),
                 store.clone(),
             ));
-            terminal.set_ended_actions(ReconnectTerminal(id), CloseTerminal(id), cx);
+            terminal.set_ended_actions(ReconnectTerminal(id), CloseEndedTerminal(id), cx);
             terminal.set_backspace(host.backspace);
             terminal.set_send_delay(host.send_delay);
             terminal.take_dropped_files();
@@ -209,6 +242,9 @@ impl TerminalPanel {
                 |this, _, event: &TerminalEvent, window, cx| match event {
                     TerminalEvent::Input(input) => {
                         cx.emit(TerminalPanelEvent::Input(this.id, input.clone()));
+                    }
+                    TerminalEvent::Copied(count) => {
+                        cx.emit(TerminalPanelEvent::Copied(*count));
                     }
                     TerminalEvent::Started => {
                         if let Some(command) = this
@@ -232,6 +268,7 @@ impl TerminalPanel {
                         }
                         cx.emit(TerminalPanelEvent::Connected(this.id, this.host_id));
                     }
+                    TerminalEvent::Exited => cx.emit(TerminalPanelEvent::ShellExited(this.id)),
                     TerminalEvent::PromptRequested(prompt) => {
                         cx.emit(TerminalPanelEvent::PromptRequested(
                             this.id,
@@ -335,6 +372,11 @@ impl TerminalPanel {
             group: self.tab_group.clone(),
             panel: cx.entity_id(),
         }
+    }
+
+    /// What each connection of the tab told on its way (连接日志).
+    pub fn connection_log(&self, cx: &App) -> Entity<ConnectionLog> {
+        self.terminal.read(cx).connection_log(cx)
     }
 
     pub fn terminal(&self) -> &Entity<TerminalView> {
@@ -513,46 +555,23 @@ impl Panel for TerminalPanel {
         ClosableTabTitle::new(("terminal-tab", id.0), mark, self.tab_title(cx))
             .connection_state(state)
             .closable(("close-terminal", id.0), Box::new(CloseTerminal(id)))
+            .listed(CenterTab::Terminal(id), cx.entity_id())
             .context_menu(move |menu, _, cx| tab_menu.build(menu, cx))
     }
 
-    /// The connection's latest round trip, beside the toolbar. Shown only
-    /// while the shell runs, so a dropped connection leaves no stale number.
+    /// The list of the tabs that do not fit, then the connection's latest
+    /// round trip. The latency shows only while the shell runs, so a
+    /// dropped connection leaves no stale number. SFTP and 重新连接 are in
+    /// the tab's menu and the terminal's, not here, where they took room.
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let terminal = self.terminal.read(cx);
-        if terminal.lifecycle(cx) != TerminalLifecycle::Running {
-            return None;
-        }
-        let latency = terminal.latency(cx)?;
-        Some(LatencyLabel::new(("terminal-latency", self.id.0), latency))
-    }
-
-    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
-        let terminal_id = self.id;
-        let reconnect_dispatch = self.focus_handle(cx);
-        // SFTP is a new connection to the host as it is now: none once it
-        // is gone or no longer an SSH host.
-        let offers_sftp = self
-            .store
-            .read(cx)
-            .host(self.host_id)
-            .is_some_and(|host| host.is_ssh());
-        let sftp = offers_sftp.then(|| {
-            Button::new(("sftp", terminal_id.0))
-                .icon(Icon::new(CatalogIcon::FolderTree))
-                .label("SFTP")
-                .tooltip(t!("terminal.remote.sftp_tooltip"))
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(OpenSftpFromTerminal(terminal_id)), cx)
-                })
-        });
-        let reconnect = Button::new(("reconnect", terminal_id.0))
-            .icon(Icon::new(CatalogIcon::RefreshCw))
-            .tooltip(t!("terminal.remote.reconnect"))
-            .on_click(move |_, window, cx| {
-                reconnect_dispatch.dispatch_action(&ReconnectTerminal(terminal_id), window, cx)
+        let latency = (terminal.lifecycle(cx) == TerminalLifecycle::Running)
+            .then(|| terminal.latency(cx))
+            .flatten()
+            .map(|latency| {
+                LatencyLabel::new(("terminal-latency", self.id.0), latency).into_any_element()
             });
-        Some(sftp.into_iter().chain([reconnect]).collect())
+        tab_bar_suffix(cx.entity_id(), self.focus_handle(cx), latency, cx)
     }
 
     fn dropdown_menu(
@@ -717,12 +736,29 @@ impl TabMenu {
                     Icon::new(IconName::Copy),
                     Box::new(CopyHostAddress(host_id)),
                 )
+            })
+            // As in the terminal's own menu, after the address.
+            .when(exists, |menu| {
+                menu.menu_with_icon(
+                    t!("terminal.remote.copy_id"),
+                    Icon::new(IconName::Copy),
+                    Box::new(CopyHostId(host_id)),
+                )
             });
-        menu = menu.menu_with_icon(
-            t!("terminal.remote.reconnect"),
-            Icon::new(CatalogIcon::RefreshCw),
-            Box::new(ReconnectTerminal(id)),
-        );
+        menu = menu
+            .menu_with_icon(
+                t!("terminal.remote.reconnect"),
+                Icon::new(CatalogIcon::RefreshCw),
+                Box::new(ReconnectTerminal(id)),
+            )
+            // What the connections of an SSH terminal told on their way.
+            .when(protocol.is_ssh(), |menu| {
+                menu.menu_with_icon(
+                    t!("shared.connection_log.menu"),
+                    Icon::new(CatalogIcon::ScrollText),
+                    Box::new(ShowConnectionLog(CenterTab::Terminal(id))),
+                )
+            });
         if self.editable && exists {
             menu = menu
                 .menu_with_icon(

@@ -9,7 +9,8 @@ use gpui_kit::*;
 
 use crate::analytics::Counter;
 use crate::app::{
-    ImportJumpServer, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt, ImportSshConfig,
+    ImportElecterm, ImportJumpServer, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt,
+    ImportSshConfig,
     ImportTabby, ImportXshell,
 };
 use crate::host::{ImportOutcome, ImportSource, open_import_dialog};
@@ -136,6 +137,15 @@ impl Workspace {
         );
     }
 
+    pub(super) fn on_import_electerm(
+        &mut self,
+        _: &ImportElecterm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_import(ImportSource::Electerm, window, cx);
+    }
+
     /// Where 导入 reads from: tests point it at a temporary directory.
     pub fn set_ssh_dir(&mut self, ssh_dir: Option<PathBuf>) {
         self.ssh_dir = ssh_dir;
@@ -175,6 +185,7 @@ impl Workspace {
             ImportSource::Xshell => Counter::ImportXshell,
             ImportSource::MobaXterm => Counter::ImportMobaXterm,
             ImportSource::SecureCrt => Counter::ImportSecureCrt,
+            ImportSource::Electerm => Counter::ImportElecterm,
         });
         if outcome.failed {
             return;

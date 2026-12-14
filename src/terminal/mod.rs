@@ -32,6 +32,7 @@ mod terminal_panel;
 mod terminal_view;
 mod theme;
 mod transport;
+mod xmodem;
 mod zmodem;
 
 pub use background::{BackgroundImage, TerminalBackground};
@@ -54,11 +55,12 @@ pub use highlight::{
     HighlightColor, HighlightRule, HighlightSet, PatternError, TerminalHighlights,
     are_former_examples, default_rules,
 };
-pub use input::{TerminalInput, TerminalInputEvent};
+pub use input::{TerminalInput, TerminalInputEvent, character_count};
 pub use kept_output::KEPT_LINES;
 pub use local_pty::LocalPtyTransportProvider;
 pub use local_shell::{
     LocalLaunch, LocalShell, command_words, default_shell_name, installed_shells, quote_word,
+    typed_paths,
 };
 pub use local_terminal_panel::{LocalTerminalPanel, LocalTerminalPanelEvent, SavedName};
 pub use login_commands::typing_on_login;
@@ -95,4 +97,5 @@ pub use transport::{
     SharedTerminalTransportFactory, TelnetTerminalTransportProvider, TerminalChannels,
     TerminalTransport, TerminalTransportCommand, TerminalTransportEvent, TerminalTransportFactory,
 };
-pub use zmodem::{ZmodemDirection, ZmodemReply};
+pub use xmodem::ModemTransfer;
+pub use zmodem::{TransferDirection, ZmodemReply};

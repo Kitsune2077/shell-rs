@@ -194,6 +194,22 @@ workspace.status.terminal_size:
   zh-CN: 终端尺寸：%{columns} 列，%{rows} 行
   en: "Terminal size: %{columns} columns, %{rows} rows"
   ja: ターミナルのサイズ：%{columns} 列、%{rows} 行
+# For a few seconds after a paste into a terminal, so a password pasted
+# into a prompt that doesn't echo still shows that it went in. Counted in
+# characters; only the count, never the pasted text.
+workspace.status.pasted.one:
+  en: Pasted %{count} character
+workspace.status.pasted.other:
+  zh-CN: 已粘贴 %{count} 个字符
+  en: Pasted %{count} characters
+  ja: "%{count} 文字を貼り付けました"
+# For a few seconds after copying from a terminal, as after a paste.
+workspace.status.copied.one:
+  en: Copied %{count} character
+workspace.status.copied.other:
+  zh-CN: 已复制 %{count} 个字符
+  en: Copied %{count} characters
+  ja: "%{count} 文字をコピーしました"
 
 # 最近连接, the start page.
 workspace.recent.title:
@@ -225,6 +241,18 @@ workspace.copied_id:
   zh-CN: 已复制 ID %{id}
   en: Copied ID %{id}
   ja: ID %{id} をコピーしました
+workspace.copied_addresses.one:
+  en: Copied %{count} address
+workspace.copied_addresses.other:
+  zh-CN: 已复制 %{count} 个地址
+  en: Copied %{count} addresses
+  ja: "%{count} 個のアドレスをコピーしました"
+workspace.copied_ids.one:
+  en: Copied %{count} ID
+workspace.copied_ids.other:
+  zh-CN: 已复制 %{count} 个 ID
+  en: Copied %{count} IDs
+  ja: "%{count} 個の ID をコピーしました"
 # 录制当前终端: where the recording was saved, or why there is none.
 workspace.recording.saved:
   zh-CN: 录制已保存到 %{path}
@@ -355,6 +383,24 @@ workspace.quit:
   zh-CN: 退出
   en: Quit
   ja: 終了
+# Closing terminals and SFTP tabs with nothing unsaved (关闭标签前确认).
+# The note is there while the tab has a session to end.
+workspace.close_tab.title:
+  zh-CN: 关闭“%{name}”？
+  en: Close “%{name}”?
+  ja: 「%{name}」を閉じますか？
+workspace.close_tab.terminal_note:
+  zh-CN: 这个终端的会话会结束。
+  en: The terminal’s session will end.
+  ja: このターミナルのセッションは終了します。
+workspace.close_tab.sftp_note:
+  zh-CN: 这个标签的 SFTP 连接会断开。
+  en: The tab’s SFTP connection will close.
+  ja: このタブの SFTP 接続は切断されます。
+workspace.close_tab.tabs_note:
+  zh-CN: 这些标签里的会话会结束。
+  en: The sessions in these tabs will end.
+  ja: これらのタブのセッションは終了します。
 workspace.unsaved.close_tabs_title.one:
   en: Close 1 tab?
 workspace.unsaved.close_tabs_title.other:
@@ -472,10 +518,14 @@ workspace.zmodem.choose_files:
   zh-CN: 上传
   en: Upload
   ja: アップロード
-workspace.zmodem.choose_folder:
+workspace.transfer.choose_folder:
   zh-CN: 保存到此处
   en: Save here
   ja: ここに保存
+workspace.transfer.send:
+  zh-CN: 发送
+  en: Send
+  ja: 送信
 workspace.zmodem.files_only:
   zh-CN: ZMODEM 只能上传文件，文件夹请用 SFTP 上传
   en: ZMODEM uploads only files. Upload folders with SFTP.

@@ -1,6 +1,7 @@
 use super::{
-    ExplorerId, ExternalEditor, FileLocation, FilePane, FilePaneEvent, LoadIntent, PaneSide,
-    QueueId, QueueState, Removal, SftpPaneLayout, TransferIndicator, TransferJob, TransferQueue,
+    ExplorerId, ExternalEditor, FileLocation, FilePane, FilePaneEvent, LoadIntent, LocalFolders,
+    PaneSide, QueueHeights, QueueId, QueueState, Removal, SftpPaneLayout, TransferIndicator,
+    TransferJob, TransferQueue,
     file_edit::{Opening, PendingFile},
     find_window::{FIND_REQUESTS, FindWindow},
     pane_operations::PendingOperation,
@@ -10,12 +11,13 @@ use super::{
 use crate::app::ExplorerDispatch as _;
 use crate::{
     app::{
-        CatalogIcon, CenterTab, CloseExplorer, CopyHostAddress, ExplorerAction, ExplorerCommand,
-        OpenSftpFromExplorer, RenameExplorer, RevealHost,
+        CatalogIcon, CenterTab, CloseExplorer, CopyHostAddress, CopyHostId, ExplorerAction,
+        ExplorerCommand, OpenSftpFromExplorer, RenameExplorer, RevealHost, ShowConnectionLog,
     },
-    connection::{ConnectionPrompt, ConnectionPromptReply, Latency, RememberedSecrets},
+    connection::{ConnectionPrompt, ConnectionPromptReply, Latency, LogEvent, RememberedSecrets},
     host::{
-        AuthKind, BookmarkSide, ConnectionState, Host, HostDraft, HostId, HostLogin, HostStore,
+        AuthKind, BookmarkSide, ConnectionState, Host, HostDraft, HostId, HostLogin, HostOs,
+        HostStore,
     },
     i18n::t,
     sftp::{
@@ -23,16 +25,18 @@ use crate::{
         SharedLocalDirectoryProvider, SharedSftpTransportProvider, TextFile, TransferDirection,
         TransferPhase, TransferQuestion, UploadRequest, describe_sftp_error,
     },
-    shared::{ClosableTabTitle, HostMark, LatencyLabel, RenamableTab, close_tab_items},
+    shared::{
+        ClosableTabTitle, ConnectionLog, HostMark, LatencyLabel, LogLineKind, RenamableTab,
+        close_tab_items, tab_bar_suffix,
+    },
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-    button::Button,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
     dialog::DialogButtonProps,
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     menu::PopupMenu,
     notification::Notification,
-    resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable},
     spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
@@ -56,6 +60,16 @@ enum Kind {
     RemoteFiles,
     /// A local terminal's 文件: the local pane, no connection.
     LocalFiles,
+}
+/// What a remote terminal's 文件 does with the connection once its queue
+/// has nothing left to run, the terminal's shell having ended while a batch
+/// ran (issue #209). The connection stays that long, for the queue alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterShell {
+    /// Let it go: the terminal has no connection of its own now.
+    Disconnect,
+    /// Go over to the one the terminal has made since.
+    Reconnect,
 }
 #[derive(Clone, Debug)]
 pub enum ExplorerPanelEvent {
@@ -109,6 +123,9 @@ pub struct ExplorerPanel {
     /// File operations waiting for their result, by request id.
     pub(super) operations: HashMap<u64, PendingOperation>,
     pub(super) next_operation: u64,
+    /// 转到链接目标 waiting for the server to resolve a link, by request id:
+    /// whether the link points to a folder.
+    pub(super) resolving: HashMap<u64, bool>,
     /// Reads and writes for the editor waiting for the worker, by request
     /// id; the files being read for a new editor tab.
     pub(super) files: HashMap<u64, PendingFile>,
@@ -128,6 +145,9 @@ pub struct ExplorerPanel {
     /// The engine is working on a command: a batch, a resume or a discard.
     /// Cleared by its `Idle`, which is when the next batch may go.
     pub(super) engine_busy: bool,
+    /// A remote terminal's 文件 whose terminal's shell ended while a batch
+    /// ran: what it does once the queue is done (see [`AfterShell`]).
+    after_shell: Option<AfterShell>,
     pub(super) question: Option<TransferQuestion>,
     /// A transfer question is on screen, as opposed to a dialog of the
     /// user's own such as the confirmation of the next upload.
@@ -139,6 +159,9 @@ pub struct ExplorerPanel {
     /// A title the user gave this tab. Lives as long as the tab, like the
     /// rest of the layout.
     custom_title: Option<SharedString>,
+    /// What each connection of the tab told on its way (连接日志, issue
+    /// #212).
+    connection_log: Entity<ConnectionLog>,
     /// The pane that held focus last, which takes it back on activation.
     last_remote: bool,
     /// The right sidebar's 文件 for a remote terminal, on the terminal's
@@ -176,6 +199,9 @@ pub struct ExplorerPanel {
     pub(super) leading: [bool; 2],
     /// The load a pane makes to follow the other, and where to.
     pub(super) mirroring: Option<Mirroring>,
+    /// The local pane went somewhere since the tab opened, or since a
+    /// download's folder was last chosen here: downloads go where it is.
+    local_moved: bool,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
 }
@@ -296,6 +322,9 @@ impl ExplorerPanel {
             )
         });
         let sync_browsing = kind == Kind::Tab && host.sync_browsing;
+        if host.os == Some(HostOs::Windows) {
+            remote.update(cx, |pane, _| pane.set_windows_host());
+        }
         match kind {
             // Listing a folder such as Downloads makes macOS ask for access,
             // which a pane nobody sees has no business doing.
@@ -317,8 +346,9 @@ impl ExplorerPanel {
                 for pane in [&local, &remote] {
                     pane.update(cx, |pane, cx| pane.set_sync_browsing(sync_browsing, cx));
                 }
+                let start = LocalFolders::current(cx).start;
                 local.update(cx, |pane, cx| {
-                    pane.load_local(home, LoadIntent::Reload, local_provider.clone(), window, cx)
+                    pane.load_local_start(start, local_provider.clone(), window, cx)
                 });
             }
         }
@@ -382,9 +412,15 @@ impl ExplorerPanel {
                     intent,
                     from,
                     path,
-                } => this.pane_loaded(remote, *request_id, *intent, from, path, window, cx),
+                } => {
+                    if !remote && path.is_ok() && *intent != LoadIntent::Reload {
+                        this.local_moved = true;
+                    }
+                    this.pane_loaded(remote, *request_id, *intent, from, path, window, cx)
+                }
             }
         };
+        let queue_split = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&local, window, pane_event(false)),
@@ -405,6 +441,26 @@ impl ExplorerPanel {
                     cx.notify();
                 })
             }),
+            // Dragged: the next queues open as tall.
+            cx.subscribe_in(
+                &queue_split,
+                window,
+                |this, split, _: &ResizablePanelEvent, window, cx| {
+                    let Some(height) = split.read(cx).sizes().last().copied() else {
+                        return;
+                    };
+                    this.dispatch.dispatch_explorer_action(
+                        &ExplorerAction::new(
+                            this.id,
+                            ExplorerCommand::RememberQueueHeight {
+                                height: f32::from(height).round() as u32,
+                            },
+                        ),
+                        window,
+                        cx,
+                    );
+                },
+            ),
             cx.on_app_quit(|this, _| {
                 this.send(SftpCommand::Shutdown);
                 async {}
@@ -427,6 +483,7 @@ impl ExplorerPanel {
             local_provider,
             operations: HashMap::new(),
             next_operation: 0,
+            resolving: HashMap::new(),
             files: HashMap::new(),
             opening: HashSet::new(),
             find: None,
@@ -440,6 +497,7 @@ impl ExplorerPanel {
             latency: None,
             queue: TransferQueue::default(),
             engine_busy: false,
+            after_shell: None,
             question: None,
             question_shown: false,
             dialog_open: false,
@@ -447,18 +505,20 @@ impl ExplorerPanel {
             focus_handle,
             tab_group: None,
             custom_title: None,
+            connection_log: cx.new(|_| ConnectionLog::default()),
             last_remote: true,
             sidebar,
             local_only,
             follow: false,
             follow_target: None,
             panes_split: cx.new(|_| ResizableState::default()),
-            queue_split: cx.new(|_| ResizableState::default()),
+            queue_split,
             pane_layout: SftpPaneLayout::current(cx),
             local_share: 0.5,
             sync_browsing,
             leading: [false; 2],
             mirroring: None,
+            local_moved: false,
             queue_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
             _events: events_task,
@@ -490,6 +550,17 @@ impl ExplorerPanel {
     }
     pub fn local(&self) -> &Entity<FilePane> {
         &self.local
+    }
+    /// Where a download is asked to go, unless dropped on a folder: the
+    /// latest the user said. That is the local pane's folder once it has
+    /// been taken somewhere, as in WinSCP; till then the folder last chosen
+    /// in the question, in any tab or before a restart; with none, the
+    /// local pane's.
+    pub(super) fn download_target(&self, cx: &App) -> String {
+        LocalFolders::current(cx)
+            .download
+            .filter(|_| !self.local_moved)
+            .unwrap_or_else(|| self.local.read(cx).path())
     }
     pub fn remote(&self) -> &Entity<FilePane> {
         &self.remote
@@ -570,6 +641,58 @@ impl ExplorerPanel {
     /// stopped (that one goes on with its own 继续).
     pub fn can_reconnect(&self) -> bool {
         self.state != ConnectionState::Connecting && !self.engine_busy && !self.head_stopped()
+    }
+    /// 重新连接, when it is there: a new connection for an SFTP tab, a new
+    /// channel on the terminal's for 文件.
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_reconnect() {
+            if self.state == ConnectionState::Connected {
+                self.disconnect(window, cx);
+            }
+            // With no stopped batch, 继续 is a bare reconnect.
+            self.engine_busy = true;
+            self.send(SftpCommand::Resume);
+        }
+    }
+    /// A remote terminal's 文件: the terminal's shell ended on its own,
+    /// for want of input (`TMOUT`) or with `exit`. Its connection stays
+    /// while 文件 has a channel on it, as ssh's stays for its forwarded
+    /// connections (see the SSH transport's `outlive_shell`): 文件 lets go
+    /// at once, or once the batches in its queue have run (issue #209).
+    pub fn shell_exited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine_busy {
+            self.after_shell = Some(AfterShell::Disconnect);
+            cx.notify();
+        } else {
+            self.disconnect(window, cx);
+        }
+    }
+    /// A remote terminal's 文件: the terminal connected again. 文件 opens
+    /// a channel on the new connection, at once, or once what it still runs
+    /// on the old one is done.
+    pub fn terminal_connected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.after_shell.is_some() {
+            self.after_shell = Some(AfterShell::Reconnect);
+            cx.notify();
+        } else {
+            self.reconnect(window, cx);
+        }
+    }
+    /// The terminal's shell ended and 文件 kept its connection for the
+    /// queue, which is done now: as the terminal is.
+    fn after_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(after) = self.after_shell.take() else {
+            return;
+        };
+        self.disconnect(window, cx);
+        if after == AfterShell::Reconnect {
+            self.reconnect(window, cx);
+        }
+    }
+    /// The terminal's shell ended and the connection stays only until the
+    /// queue is done, which the queue says.
+    pub(super) fn disconnects_after_queue(&self) -> bool {
+        self.after_shell == Some(AfterShell::Disconnect)
     }
     /// Tell the user the remote side is disconnected, and why, with 重新连接
     /// right there. When the queue owns reconnecting (a stopped batch waits
@@ -725,8 +848,16 @@ impl ExplorerPanel {
         self.send(SftpCommand::PromptReply { request_id, reply });
     }
     pub fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state != ConnectionState::Disconnected {
+            self.log(
+                LogLineKind::Stopped(t!("sftp.worker.disconnected").to_string()),
+                cx,
+            );
+        }
         self.send(SftpCommand::Disconnect);
         self.state = ConnectionState::Disconnected;
+        // Whatever the queue was waited for, it goes now.
+        self.after_shell = None;
         self.remote.update(cx, |pane, cx| {
             pane.disconnected(t!("explorer.connection.lost").to_string(), cx)
         });
@@ -734,6 +865,16 @@ impl ExplorerPanel {
         self.sync_available(cx);
         cx.emit(ExplorerPanelEvent::StateChanged(self.id, self.host_id));
         cx.notify();
+    }
+    /// What each connection of the tab told on its way.
+    pub fn connection_log(&self) -> Entity<ConnectionLog> {
+        self.connection_log.clone()
+    }
+    fn log(&self, line: LogLineKind, cx: &mut App) {
+        self.connection_log.update(cx, |log, cx| {
+            log.push(line);
+            cx.notify();
+        });
     }
     /// Close this tab's transfer confirmation or question, if one is open.
     fn close_transfer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,12 +911,16 @@ impl ExplorerPanel {
     fn on_event(&mut self, event: SftpEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             SftpEvent::Connecting => {
+                let again = !self.connection_log.read(cx).is_empty();
+                self.log(LogLineKind::Connecting { again }, cx);
                 self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
                 self.state = ConnectionState::Connecting;
                 self.latency = None;
+                self.remote.update(cx, |pane, cx| pane.clear_banner(cx));
                 cx.emit(ExplorerPanelEvent::StateChanged(self.id, self.host_id));
             }
             SftpEvent::Connected { home } => {
+                self.log(LogLineKind::SftpReady, cx);
                 self.state = ConnectionState::Connected;
                 self.copies_reconnected();
                 let first = self.remote.read(cx).home().is_empty();
@@ -797,6 +942,15 @@ impl ExplorerPanel {
                 cx.emit(ExplorerPanelEvent::StateChanged(self.id, self.host_id));
             }
             SftpEvent::Disconnected(message) => {
+                // Up, it went away; else it never came up. The user's own
+                // disconnect is logged as they asked for it.
+                match self.state {
+                    ConnectionState::Connected => self.log(LogLineKind::Lost(message.clone()), cx),
+                    ConnectionState::Connecting => {
+                        self.log(LogLineKind::Failed(message.clone()), cx)
+                    }
+                    ConnectionState::Disconnected => {}
+                }
                 self.state = ConnectionState::Disconnected;
                 self.latency = None;
                 self.abandon_remote_operations(cx);
@@ -815,6 +969,13 @@ impl ExplorerPanel {
                 self.generation,
                 prompt,
             )),
+            SftpEvent::Log(entry) => {
+                if let LogEvent::Banner(banner) = &entry.event {
+                    self.remote
+                        .update(cx, |pane, cx| pane.add_banner(banner.as_str(), cx));
+                }
+                self.log(LogLineKind::Step(entry), cx);
+            }
             // The search's listings, and an answer to one stopped since.
             SftpEvent::Listed { request_id, result } if request_id >= FIND_REQUESTS => {
                 self.find_listed(request_id, result, cx)
@@ -824,6 +985,9 @@ impl ExplorerPanel {
             }),
             SftpEvent::Operated { request_id, result } => {
                 self.finish_operation(request_id, result, window, cx)
+            }
+            SftpEvent::Resolved { request_id, result } => {
+                self.link_resolved(request_id, result, window, cx)
             }
             SftpEvent::FileRead { request_id, result } => self.finish_file_read(request_id, result),
             SftpEvent::FileWritten { request_id, result } => {
@@ -886,6 +1050,9 @@ impl ExplorerPanel {
             SftpEvent::Idle => {
                 self.engine_busy = false;
                 self.start_next_if_idle(window, cx);
+                if !self.engine_busy {
+                    self.after_queue(window, cx);
+                }
             }
             SftpEvent::Notice(message) => {
                 window.push_notification(Notification::error(message), cx);
@@ -1129,18 +1296,30 @@ impl ExplorerPanel {
                 let paths: Vec<String> = pane
                     .selected_entries(cx)
                     .iter()
-                    .map(|entry| {
-                        if entry.is_parent() {
-                            pane.parent_path()
-                        } else {
-                            pane.child_path_of(&entry.name)
-                        }
-                    })
+                    .map(|entry| pane.entry_path(entry))
                     .collect();
                 if !paths.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
                 }
             }
+            ExplorerCommand::CopySelectedNames { remote } => {
+                let names: Vec<String> = self
+                    .pane(*remote)
+                    .read(cx)
+                    .selected_entries(cx)
+                    .iter()
+                    .filter(|entry| !entry.is_parent())
+                    .map(|entry| entry.name.to_string())
+                    .collect();
+                if !names.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+                }
+            }
+            // A terminal's business: the workspace does them.
+            ExplorerCommand::OpenInTerminal { .. } | ExplorerCommand::InsertPaths { .. } => {}
+            ExplorerCommand::GoToLinkTarget { .. } => self.go_to_link_target(cx),
+            ExplorerCommand::NewLink { .. } => self.open_new_link(window, cx),
+            ExplorerCommand::MoveTo { .. } => self.open_move_to(window, cx),
             ExplorerCommand::FocusPane { remote } => {
                 let pane = if self.sidebar {
                     self.sidebar_pane()
@@ -1178,12 +1357,16 @@ impl ExplorerPanel {
                     .iter()
                     .map(|name| remote.child_path_of(name))
                     .collect();
-                let target = self.local.read(cx).path();
+                let target = self.download_target(cx);
                 self.open_download(paths, target, window, cx);
             }
             ExplorerCommand::DownloadPaths { paths, target } => {
                 self.open_download(paths.clone(), target.clone(), window, cx)
             }
+            // The workspace keeps the folder; here it outdoes the pane's.
+            ExplorerCommand::RememberDownloadFolder { .. } => self.local_moved = false,
+            // The workspace keeps it; this queue is already that tall.
+            ExplorerCommand::RememberQueueHeight { .. } => {}
             ExplorerCommand::Enqueue(job) => self.enqueue(job.clone(), window, cx),
             ExplorerCommand::Delete { remote } => self.confirm_delete(*remote, window, cx),
             ExplorerCommand::DeletePaths { paths } => self.delete_paths(paths.clone(), window, cx),
@@ -1262,16 +1445,7 @@ impl ExplorerPanel {
                     self.send(SftpCommand::Resume);
                 }
             }
-            ExplorerCommand::Reconnect => {
-                if self.can_reconnect() {
-                    if self.state == ConnectionState::Connected {
-                        self.disconnect(window, cx);
-                    }
-                    // With no stopped batch, 继续 is a bare reconnect.
-                    self.engine_busy = true;
-                    self.send(SftpCommand::Resume);
-                }
-            }
+            ExplorerCommand::Reconnect => self.reconnect(window, cx),
             ExplorerCommand::DiscardTransfer => {
                 if !self.engine_busy && self.head_stopped() {
                     self.queue.abandon_head(Removal::Discarded);
@@ -1368,6 +1542,7 @@ impl Panel for ExplorerPanel {
             .connection_state(state)
             .when_some(transfer, |title, badge| title.trailing(badge))
             .closable(("close-explorer", id.0), Box::new(CloseExplorer(id)))
+            .listed(CenterTab::Explorer(id), cx.entity_id())
             .context_menu(move |popup, _, cx| menu.build(popup, cx))
     }
     fn dropdown_menu(
@@ -1378,36 +1553,18 @@ impl Panel for ExplorerPanel {
     ) -> PopupMenu {
         self.tab_menu(cx).build(menu, cx)
     }
-    /// The connection's latest round trip, as on a terminal tab. Shown only
-    /// while connected, so a dropped connection leaves no stale number.
-    fn title_suffix(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// The list of the tabs that do not fit, then the connection's latest
+    /// round trip, as on a terminal tab. The latency shows only while
+    /// connected, so a dropped connection leaves no stale number. 打开 SFTP
+    /// and 重新连接 are in the tab's menu.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let latency = self
             .latency
-            .filter(|_| self.state == ConnectionState::Connected)?;
-        Some(LatencyLabel::new(("sftp-latency", self.id.0), latency))
-    }
-    /// A terminal tab's buttons that apply here too.
-    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
-        let id = self.id;
-        Some(vec![
-            Button::new(("open-sftp", id.0))
-                .icon(Icon::new(CatalogIcon::FolderTree))
-                .label("SFTP")
-                .tooltip(t!("explorer.tab.open_sftp_tip"))
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(OpenSftpFromExplorer(id)), cx)
-                }),
-            Button::new(("reconnect-sftp", id.0))
-                .icon(Icon::new(CatalogIcon::RefreshCw))
-                .tooltip(t!("explorer.connection.reconnect"))
-                .disabled(!self.can_reconnect())
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(
-                        Box::new(ExplorerAction::new(id, ExplorerCommand::Reconnect)),
-                        cx,
-                    )
-                }),
-        ])
+            .filter(|_| self.state == ConnectionState::Connected)
+            .map(|latency| {
+                LatencyLabel::new(("sftp-latency", self.id.0), latency).into_any_element()
+            });
+        tab_bar_suffix(cx.entity_id(), self.focus_handle(cx), latency, cx)
     }
     fn inner_padding(&self, _: &App) -> bool {
         false
@@ -1450,6 +1607,9 @@ fn needs_connection(command: &ExplorerCommand) -> bool {
         | C::Delete { remote }
         | C::Rename { remote }
         | C::New { remote, .. }
+        | C::GoToLinkTarget { remote }
+        | C::NewLink { remote }
+        | C::MoveTo { remote }
         | C::Properties { remote }
         | C::Operate { remote, .. }
         | C::CreateSyncFolder { remote, .. } => *remote,
@@ -1571,6 +1731,11 @@ impl TabMenu {
                     Icon::new(IconName::Copy),
                     Box::new(CopyHostAddress(host_id)),
                 )
+                .menu_with_icon(
+                    t!("explorer.tab.copy_id"),
+                    Icon::new(IconName::Copy),
+                    Box::new(CopyHostId(host_id)),
+                )
             })
             .when(self.saved, |menu| {
                 menu.menu_with_icon(
@@ -1584,6 +1749,11 @@ impl TabMenu {
                 Icon::new(CatalogIcon::RefreshCw),
                 Box::new(ExplorerAction::new(id, ExplorerCommand::Reconnect)),
                 !self.can_reconnect,
+            )
+            .menu_with_icon(
+                t!("shared.connection_log.menu"),
+                Icon::new(CatalogIcon::ScrollText),
+                Box::new(ShowConnectionLog(CenterTab::Explorer(id))),
             )
             .menu_with_check(
                 t!("explorer.sync_browsing.name"),
@@ -1633,7 +1803,8 @@ impl Render for ExplorerPanel {
                 .into_any_element()
         };
         // The queue always has its place, shown only with something in it,
-        // so the panes keep their split when it comes and goes.
+        // so the panes keep their split when it comes and goes. It keeps its
+        // height as the window resizes; the panes take the rest.
         v_flex()
             .id(("explorer", sid.0))
             .test_support()
@@ -1647,8 +1818,12 @@ impl Render for ExplorerPanel {
                         .child(resizable_panel().child(panes))
                         .child(
                             resizable_panel()
-                                .size(px(180.))
-                                .size_range(px(96.)..px(480.))
+                                .size(px(QueueHeights::current(cx).height(self.sidebar)))
+                                .size_range(
+                                    px(*QueueHeights::RANGE.start())
+                                        ..px(*QueueHeights::RANGE.end()),
+                                )
+                                .fixed()
                                 .visible(!self.queue.is_empty())
                                 .child(self.render_queue(cx)),
                         ),

@@ -391,7 +391,7 @@ impl FindFiles {
         }
     }
 
-    /// 下载…: the usual question, starting from the local pane's folder.
+    /// 下载…: the usual question, starting from where downloads go.
     fn download(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.targets(cx).iter().map(FoundFile::path).collect();
         if !paths.is_empty() {
@@ -399,7 +399,7 @@ impl FindFiles {
                 true,
                 |explorer, cx| ExplorerCommand::DownloadPaths {
                     paths,
-                    target: explorer.local().read(cx).path(),
+                    target: explorer.download_target(cx),
                 },
                 cx,
             );
@@ -1335,6 +1335,8 @@ impl ExplorerPanel {
             display_id: window.display(cx).map(|display| display.id()),
             window_min_size: Some(gpui_kit::size(px(520.), px(380.))),
             app_id: Some(crate::app::DESKTOP_APP_ID.into()),
+            // The frame the main window has, 使用系统标题栏 or not.
+            window_decorations: crate::app::SystemTitleBar::get(cx).decorations(),
             ..TitleBar::window_options()
         };
         let mut view = None;

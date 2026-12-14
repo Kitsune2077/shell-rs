@@ -151,10 +151,16 @@ impl SftpWorker {
         let (answers_tx, answers) = async_channel::unbounded();
         let (operations_tx, operations) = async_channel::bounded(1);
         let prompt_events = events.clone();
-        let prompts = Arc::new(SshPrompts::new(
-            Arc::new(move |p| prompt_events.try_send(EngineEvent::Prompt(p))),
-            shutdown.clone(),
-        ));
+        let log_events = events.clone();
+        let prompts = Arc::new(
+            SshPrompts::new(
+                Arc::new(move |p| prompt_events.try_send(EngineEvent::Prompt(p))),
+                shutdown.clone(),
+            )
+            .logging(Arc::new(move |entry| {
+                log_events.try_send(EngineEvent::Log(entry));
+            })),
+        );
         let client: Arc<RwLock<Option<Arc<SftpClient>>>> = Arc::new(RwLock::new(None));
         let busy = Arc::new(AtomicBool::new(false));
         let router = {
@@ -229,6 +235,26 @@ impl SftpWorker {
                                 };
                                 let _ = events
                                     .send(EngineEvent::Operated { request_id, result })
+                                    .await;
+                            });
+                        }
+                        SftpCommand::Resolve { request_id, path } => {
+                            let shared = client.clone();
+                            let connected = client.read().await.clone();
+                            let events = events.clone();
+                            tokio::spawn(async move {
+                                let result = match connected {
+                                    Some(connected) => match connected.canonicalize(&path).await {
+                                        Ok(path) => Ok(path),
+                                        Err(error) => {
+                                            drop_broken(&shared, &connected, &events, &error).await;
+                                            Err(error.into())
+                                        }
+                                    },
+                                    None => Err(not_connected()),
+                                };
+                                let _ = events
+                                    .send(EngineEvent::Resolved { request_id, result })
                                     .await;
                             });
                         }
