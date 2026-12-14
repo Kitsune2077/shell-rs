@@ -140,7 +140,7 @@ impl Core {
         // Not through a bastion host that opened a link: another channel
         // ends its session. A JumpServer route is the exception: koko
         // serves the probe beside the shell.
-        let probe_the_host = login.probes_beside_the_shell();
+        let probe_the_host = login.exec_beside_the_shell();
         let connection = self.start(login);
         let (store, mut state) = (self.store.clone(), connection.inner.state.clone());
         self.handle.spawn(async move {

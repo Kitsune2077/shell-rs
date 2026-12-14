@@ -86,9 +86,9 @@ impl SshConnectionConfig {
         self.login.shell_only
     }
 
-    /// See [`HostLogin::probes_beside_the_shell`].
-    pub fn probes_beside_the_shell(&self) -> bool {
-        self.login.probes_beside_the_shell()
+    /// See [`HostLogin::exec_beside_the_shell`].
+    pub fn exec_beside_the_shell(&self) -> bool {
+        self.login.exec_beside_the_shell()
     }
 }
 
