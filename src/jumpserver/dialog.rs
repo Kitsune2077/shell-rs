@@ -640,6 +640,7 @@ impl JumpServerDialog {
             return;
         };
         let base_url = self.url.read(cx).value().trim().to_string();
+        let auth = form_auth(self, cx);
         let mut targets = Vec::new();
         {
             let store = self.store.read(cx);
@@ -648,7 +649,9 @@ impl JumpServerDialog {
                 let saved = store
                     .jumpserver_servers()
                     .iter()
-                    .find(|saved| saved.draft().is_same(&draft))
+                    // Another account's source for the same bastion and
+                    // organization is not this login's to rewrite.
+                    .find(|saved| saved.draft().is_same(&draft) && saved.auth == auth)
                     .map(|saved| saved.id);
                 if let Some(id) = saved
                     && let Some(secret_ref) =
@@ -1241,6 +1244,14 @@ impl JumpServerDialog {
             .find(|saved| saved.draft().is_same(&draft))
             .map(|saved| saved.id);
         if let Some(id) = saved {
+            // The form's login is the one that just worked for this
+            // bastion and organization: a source saved with another
+            // account follows it, so its hosts log in as this one does.
+            let mut draft = draft;
+            draft.auth = form_auth(self, cx);
+            self.store.update(cx, |store, cx| {
+                store.update_jumpserver_server(id, draft, cx)
+            });
             return id;
         }
         let mut draft = draft;
