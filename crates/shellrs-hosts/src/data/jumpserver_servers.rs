@@ -41,7 +41,7 @@ impl HostData {
             base_url: server.base_url.to_string(),
             host: server.ssh_host()?,
             terminal_port: server.ssh_port,
-            org: server.org.as_ref().map(|org| org.to_string()),
+            org: route.org.as_ref().map(|org| org.to_string()),
             asset: route.asset.to_string(),
             account: route.account.to_string(),
             // The SFTP tab's login is built the same way and marks this
@@ -160,8 +160,6 @@ mod tests {
         JumpServerServerDraft {
             name: "堡垒机".into(),
             base_url: "https://jms.example.com".into(),
-            org: Some("org-1".into()),
-            org_name: Some("生产".into()),
             auth: JumpServerAuth::AccessKey {
                 id: "key-id".into(),
             },
@@ -180,7 +178,6 @@ mod tests {
         let again = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
         let server = again.jumpserver_server(id).unwrap();
         assert_eq!(server.name.as_ref(), "堡垒机");
-        assert_eq!(server.org.as_deref(), Some("org-1"));
         assert_eq!(server.ssh_port, 2222);
         assert_eq!(server.keychain_id.as_str(), keychain_id.as_str());
         assert_eq!(server.ssh_host().as_deref(), Some("jms.example.com"));
@@ -204,7 +201,8 @@ mod tests {
         ));
         let draft = {
             let mut draft = data.host(host).unwrap().draft();
-            draft.route = Route::JumpServer(JumpServerRoute::new(id, "asset-1", "acc-1"));
+            draft.route =
+                Route::JumpServer(JumpServerRoute::new(id, "asset-1", "acc-1").with_org("org-1"));
             draft
         };
         data.update_unnotified(host, draft);
@@ -216,6 +214,7 @@ mod tests {
         assert_eq!(jump.base_url, "https://jms.example.com");
         assert_eq!(jump.host, "jms.example.com");
         assert_eq!(jump.terminal_port, 2222);
+        assert_eq!(jump.org.as_deref(), Some("org-1"));
         assert_eq!(jump.asset, "asset-1");
         assert_eq!(jump.account, "acc-1");
         assert!(!jump.sftp);

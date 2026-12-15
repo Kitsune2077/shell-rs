@@ -154,6 +154,10 @@ jumpserver.preview.disabled:
   zh-CN: 另有 %{count} 个资产在堡垒机上已禁用，无法连接，未列出。
   en: "Another %{count} assets are disabled on the bastion host and cannot be entered, so they are not listed."
   ja: "ほかに %{count} 件の資産は JumpServer 上で無効になっており接続できないため、一覧に出していません。"
+jumpserver.preview.missing:
+  zh-CN: 另有 %{count} 台已导入的主机在堡垒机上已不存在或已不可用，本次导入不会改动它们。
+  en: "Another %{count} imported hosts are no longer on the bastion host or cannot be entered; this import leaves them as they are."
+  ja: ほかに %{count} 件のインポート済みホストが JumpServer 上に存在しないか接続できない状態です。このインポートでは変更しません。
 jumpserver.preview.no_response:
   zh-CN: 无响应
   en: No response

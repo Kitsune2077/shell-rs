@@ -8,7 +8,8 @@
 //! The wizard asks for the bastion and how to call its API (a password or
 //! an AccessKey), ticks the organizations when the account has several
 //! (any number of them are read together), lists what the account may
-//! connect to, and imports the chosen rows — one source per organization.
+//! connect to, and imports the chosen rows — one source per bastion, each
+//! host carrying its organization.
 //! The sources and their secrets stay on this computer; the assets' own
 //! logins are never read.
 

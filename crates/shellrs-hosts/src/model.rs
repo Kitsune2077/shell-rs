@@ -214,9 +214,13 @@ impl ProxyCommandSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct JumpServerRoute {
-    /// The JumpServer source (a bastion host at one organization) that mints the
+    /// The JumpServer source (a bastion host and its login) that mints the
     /// connection tokens, by its id.
     pub server: JumpServerServerId,
+    /// The organization the asset and account live in, by its id at the
+    /// bastion; `None` for the session's own. One source serves every
+    /// organization of a bastion, so each host carries its own.
+    pub org: Option<SharedString>,
     /// The asset's id at the bastion, a UUID.
     pub asset: SharedString,
     /// The account to enter the asset with, by its id at the bastion; or
@@ -232,9 +236,16 @@ impl JumpServerRoute {
     ) -> Self {
         Self {
             server,
+            org: None,
             asset: asset.into(),
             account: account.into(),
         }
+    }
+
+    /// The same route, in the organization `org` of the bastion.
+    pub fn with_org(mut self, org: impl Into<SharedString>) -> Self {
+        self.org = Some(org.into());
+        self
     }
 }
 

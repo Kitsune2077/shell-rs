@@ -1,6 +1,6 @@
 //! JumpServer 堡垒机: the sources hosts behind one are entered through. A
-//! source is one bastion at one organization: its API address, how to
-//! authenticate that API, and where the bastion's terminal (koko) listens.
+//! source is one bastion: its API address, the login that authenticates
+//! that API, and where the bastion's terminal (koko) listens.
 //! Hosts imported from it carry a [`JumpServerRoute`]; the connection
 //! mints a short-lived connection token at the bastion and logs in at its
 //! terminal port as the token, so the asset's own credentials never leave
@@ -42,30 +42,25 @@ pub struct JumpServerServerDraft {
     pub name: SharedString,
     /// The bastion's API address, such as `https://jms.example.com`.
     pub base_url: SharedString,
-    /// The organization the import worked in, by its id; `None` when the
-    /// bastion has only the one, or it never said.
-    pub org: Option<SharedString>,
-    /// The organization's name, for the source list and the tree.
-    pub org_name: Option<SharedString>,
     pub auth: JumpServerAuth,
     /// The bastion's terminal port, 2222 as JumpServer sets it up.
     pub ssh_port: u16,
 }
 
 impl JumpServerServerDraft {
-    /// Whether `self` and `other` are the same bastion at the same
-    /// organization: re-importing finds a saved source rather than making
-    /// a twin of it. The address is read without its case and its
-    /// trailing slash, as a host name is typed either way.
+    /// Whether `self` and `other` name the same bastion: re-importing
+    /// finds a saved source rather than making a twin of it. The address
+    /// is read without its case and its trailing slash, as a host name is
+    /// typed either way. The organization is the hosts' own, not the
+    /// source's, so a bastion's organizations share one source.
     pub fn is_same(&self, other: &Self) -> bool {
         normalize_url(&self.base_url) == normalize_url(&other.base_url)
-            && self.org.as_ref().map(|org| org.trim()) == other.org.as_ref().map(|org| org.trim())
     }
 }
 
 /// The address without its trailing slashes, for comparing two spellings
 /// of one.
-fn normalize_url(url: &str) -> String {
+pub(crate) fn normalize_url(url: &str) -> String {
     let mut url = url.trim().to_string();
     while url.ends_with('/') {
         url.pop();
@@ -84,8 +79,6 @@ pub struct JumpServerServer {
     pub keychain_id: PublicId,
     pub name: SharedString,
     pub base_url: SharedString,
-    pub org: Option<SharedString>,
-    pub org_name: Option<SharedString>,
     pub auth: JumpServerAuth,
     pub ssh_port: u16,
     pub sort_order: i64,
@@ -101,8 +94,6 @@ impl JumpServerServer {
             keychain_id: PublicId::generate(),
             name: draft.name,
             base_url: draft.base_url,
-            org: draft.org,
-            org_name: draft.org_name,
             auth: draft.auth,
             ssh_port: draft.ssh_port,
             sort_order: 0,
@@ -121,8 +112,6 @@ impl JumpServerServer {
         JumpServerServerDraft {
             name: self.name.clone(),
             base_url: self.base_url.clone(),
-            org: self.org.clone(),
-            org_name: self.org_name.clone(),
             auth: self.auth.clone(),
             ssh_port: self.ssh_port,
         }
@@ -214,12 +203,10 @@ pub fn host_os_of_platform(name: &str) -> Option<HostOs> {
 mod tests {
     use super::*;
 
-    fn draft(base_url: &str, org: Option<&str>) -> JumpServerServerDraft {
+    fn draft(base_url: &str) -> JumpServerServerDraft {
         JumpServerServerDraft {
             name: SharedString::from("堡垒机"),
             base_url: SharedString::from(base_url),
-            org: org.map(|org| SharedString::from(org.to_string())),
-            org_name: org.map(|org| SharedString::from(org.to_string())),
             auth: JumpServerAuth::AccessKey {
                 id: SharedString::from("key-id"),
             },
@@ -228,28 +215,22 @@ mod tests {
     }
 
     #[test]
-    fn the_same_bastion_and_organization_are_the_same_source() {
-        let one = draft("https://jms.example.com/", Some("org-1"));
-        assert!(one.is_same(&draft("https://JMS.example.com", Some("org-1"))));
-        assert!(!one.is_same(&draft("https://jms.example.com", Some("org-2"))));
-        assert!(!one.is_same(&draft("https://other.example.com", Some("org-1"))));
-        assert!(
-            draft("https://jms.example.com", None).is_same(&draft("https://jms.example.com", None))
-        );
+    fn the_same_bastion_is_the_same_source() {
+        let one = draft("https://jms.example.com/");
+        assert!(one.is_same(&draft("https://JMS.example.com")));
+        assert!(!one.is_same(&draft("https://other.example.com")));
     }
 
     #[test]
     fn the_ssh_host_is_the_urls_own() {
-        let server = JumpServerServer::new(
-            JumpServerServerId(1),
-            draft("https://jms.corp.cn/jms/", None),
-        );
+        let server =
+            JumpServerServer::new(JumpServerServerId(1), draft("https://jms.corp.cn/jms/"));
         assert_eq!(server.ssh_host().as_deref(), Some("jms.corp.cn"));
         let bad = JumpServerServer::new(
             JumpServerServerId(2),
             JumpServerServerDraft {
                 base_url: "not a url".into(),
-                ..draft("https://x", None)
+                ..draft("https://x")
             },
         );
         assert_eq!(bad.ssh_host(), None);

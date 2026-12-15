@@ -24,13 +24,13 @@ Choose 从 JumpServer 导入… in the empty area of the host list's context men
 - **Bastion address**: such as `https://jms.example.com`, with the scheme.
 - **Authentication**: username and password, or an API key (AccessKey) with its ID and secret.
 
-Choose **Connect**: ShellRS checks the login and then reads the assets. The 已保存的 JumpServer field lists the sources imported before; picking one fills the address and user, and an empty password uses the saved one.
+Choose **Connect**: ShellRS checks the login and then reads the assets. The 已保存的 JumpServer field lists the sources imported before; picking one fills the address and user; the authentication and user can still be changed, and an empty password uses the saved one while the login stays the saved one.
 
 A refused login says why — a wrong password, a locked account, a deleted Access Key, an MFA account and so on, in the bastion's own words.
 
 ## Organizations
 
-When the account belongs to several organizations, the org step lists them with checkboxes: tick one or several and choose **Read assets**. Assets, accounts and tokens all live inside an organization, so every ticked organization is read together, keeps a source of its own, and its hosts connect through that organization. When several are read at once, the default group path starts with the organization's name (`Production/East`, `Test/South`), so two organizations that spell a group alike stay apart. An account with a single organization is not asked: the read names that organization in every request. When the role may not list organizations, the account's own profile still names the ones it may work in, and the wizard asks from those (common on Enterprise). Only the builtin system organization (SYSTEM) is left out; the builtin Default one holds assets and is offered like any other.
+When the account belongs to several organizations, the org step lists them with checkboxes: tick one or several and choose **Read assets**. Assets, accounts and tokens all live inside an organization, so every ticked organization is read together, and its hosts each carry the organization they connect through (a bastion keeps one source). When several are read at once, the default group path starts with the organization's name (`Production/East`, `Test/South`), so two organizations that spell a group alike stay apart. An account with a single organization is not asked: the read names that organization in every request. When the role may not list organizations, the account's own profile still names the ones it may work in, and the wizard asks from those (common on Enterprise). Only the builtin system organization (SYSTEM) is left out; the builtin Default one holds assets and is offered like any other.
 
 ## Choosing the assets
 
@@ -49,7 +49,7 @@ After connecting, the whole asset tree is read first — one request, the same o
 
 When none of the chosen organizations holds an asset at all, the table says why and offers **Choose organization** rather than a spinner for good. Below the table, **Requests** lists the last few requests with their status and time — and copies them — so a slow or failed read says what it was doing.
 
-Choose **Import** and the hosts are made, with one JumpServer source per organization and its password or Access Key kept in the system keychain.
+Choose **Import** and the hosts are made, with one JumpServer source for the bastion and its password or Access Key kept in the system keychain.
 
 ## Using the imported hosts
 
@@ -65,6 +65,6 @@ Choose **Import** and the hosts are made, with one JumpServer source per organiz
 - **A token per connection**: each connection — reconnects, duplicated tabs, resumed transfers — mints a new token at the bastion, which must be reachable. The token's lifetime is the bastion's choice (usually minutes), and the session ends when it expires.
 - **Not synced**: hosts entered through a bastion do not travel between devices; import them on each computer.
 - **`exec --terminal` works**; a plain `exec` that the bastion's command filter holds back can be run there instead.
-- Any number of organizations can be imported in one run; each keeps a source of its own, and their accounts are read organization by organization (a few at a time).
+- Any number of organizations can be imported in one run; they share the bastion's source, and their accounts are read organization by organization (a few at a time).
 - Accounts are read one asset at a time (one request each): with thousands of assets on a slow bastion, filling them in takes minutes. The table shows the count and the time taken, what has arrived can be imported already, and closing the dialog stops the read.
 - Assets deleted or re-permissioned on the bastion do not update the imported hosts by themselves: import again — imported rows are greyed, and new ones are added.

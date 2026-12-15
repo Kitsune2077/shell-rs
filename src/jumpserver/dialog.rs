@@ -163,6 +163,8 @@ pub struct JumpServerDialog {
     password_auth: bool,
     user: Entity<InputState>,
     secret: Entity<InputState>,
+    /// Whether the secret field's placeholder said a saved secret answers.
+    secret_hint_saved: bool,
     /// The secret the login answered with, whichever field it came from:
     /// every source the import writes gets it, so each organization can
     /// mint its own tokens. This is what the form may have cleared after
@@ -192,6 +194,9 @@ pub struct JumpServerDialog {
     /// Assets the bastion has disabled: they cannot be entered, so they
     /// are not listed either, and counted at the end.
     disabled: usize,
+    /// The organizations whose tree came, by id (`None` for the session's
+    /// own): only there can an imported host be told gone.
+    tree_orgs: HashSet<Option<String>>,
     /// Why an organization could not be read at all, in the words of the
     /// interface: shown above the table, or under the form when not one
     /// organization was read.
@@ -209,7 +214,7 @@ pub struct JumpServerDialog {
     /// and no background worker stays on it for a bastion that is slow.
     stop: Arc<AtomicBool>,
     _locale: Subscription,
-    _choices: [Subscription; 2],
+    _choices: [Subscription; 3],
 }
 
 impl JumpServerDialog {
@@ -244,9 +249,10 @@ impl JumpServerDialog {
                 }
             },
         );
-        let auth_choice = cx.subscribe(
+        let auth_choice = cx.subscribe_in(
             &auth,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, cx| {
+            window,
+            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(_)) = event {
                     let password = this
                         .auth
@@ -257,11 +263,18 @@ impl JumpServerDialog {
                         == 0;
                     if password != this.password_auth {
                         this.password_auth = password;
-                        cx.notify();
+                        this.sync_secret_hint(window, cx);
                     }
                 }
             },
         );
+        let user = cx.new(|cx| InputState::new(window, cx));
+        let user_change =
+            cx.subscribe_in(&user, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_secret_hint(window, cx);
+                }
+            });
         let mut this = Self {
             store,
             fetcher,
@@ -275,8 +288,9 @@ impl JumpServerDialog {
             url: cx.new(|cx| InputState::new(window, cx).placeholder("https://jms.example.com")),
             auth,
             password_auth: true,
-            user: cx.new(|cx| InputState::new(window, cx)),
+            user,
             secret: cx.new(|cx| InputState::new(window, cx)),
+            secret_hint_saved: false,
             login_secret: None,
             orgs: Vec::new(),
             org_selected: Vec::new(),
@@ -286,6 +300,7 @@ impl JumpServerDialog {
             saved: HashSet::new(),
             unusable: 0,
             disabled: 0,
+            tree_orgs: HashSet::new(),
             org_errors: Vec::new(),
             orgs_read: 0,
             requests: VecDeque::new(),
@@ -294,7 +309,7 @@ impl JumpServerDialog {
             _reads: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             _locale: locale,
-            _choices: [source_choice, auth_choice],
+            _choices: [source_choice, auth_choice, user_change],
         };
         this.refresh_labels(window, cx);
         this
@@ -309,13 +324,16 @@ impl JumpServerDialog {
                 let Some(server) = store.jumpserver_server(*id) else {
                     continue;
                 };
-                source_labels
-                    .push(source_label(server.name.as_ref(), server.org_name.as_deref()).into());
+                source_labels.push(server.name.clone());
             }
         }
+        let selected = self
+            .chosen
+            .and_then(|id| self.sources.iter().position(|source| *source == id))
+            .map(|ix| IndexPath::new(ix + 1));
         self.source.update(cx, |select, cx| {
             select.set_items(source_labels, window, cx);
-            select.set_selected_index(None, window, cx);
+            select.set_selected_index(selected, window, cx);
         });
         let auth_labels = vec![
             t!("jumpserver.form.auth_password"),
@@ -341,6 +359,9 @@ impl JumpServerDialog {
             .and_then(|id| self.store.read(cx).jumpserver_server(id))
             .cloned()
         else {
+            // 新建连接: no saved secret answers now.
+            self.sync_secret_hint(window, cx);
+            cx.notify();
             return;
         };
         self.url.update(cx, |input, cx| {
@@ -359,11 +380,42 @@ impl JumpServerDialog {
                     .update(cx, |input, cx| input.set_value(id.as_ref(), window, cx));
             }
         }
-        self.secret.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder(t!("jumpserver.form.secret_saved"), window, cx);
-        });
+        self.secret
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.refresh_labels(window, cx);
+        self.sync_secret_hint(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the secret field may stay empty: a saved source is picked
+    /// and the form still names that source's login. Changing the kind of
+    /// login or the user asks for the secret again.
+    fn saved_secret_in_use(&self, cx: &App) -> bool {
+        self.chosen.is_some_and(|id| {
+            self.store
+                .read(cx)
+                .jumpserver_server(id)
+                .is_some_and(|server| server.auth == form_auth(self, cx))
+        })
+    }
+
+    /// Keep the secret field's placeholder in step with the form: a picked
+    /// source's saved secret answers while the login is its own; another
+    /// login has to be typed.
+    fn sync_secret_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.saved_secret_in_use(cx);
+        if saved == self.secret_hint_saved {
+            return;
+        }
+        self.secret_hint_saved = saved;
+        let placeholder: SharedString = if saved {
+            t!("jumpserver.form.secret_saved")
+        } else {
+            SharedString::default()
+        };
+        self.secret.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
         cx.notify();
     }
 
@@ -371,12 +423,14 @@ impl JumpServerDialog {
     /// blocks. The keychain, when a saved source answers with its saved
     /// secret, is read on the background thread by [`resolve_credentials`].
     fn form_snapshot(&self, cx: &App) -> FormSnapshot {
-        let saved = self.chosen.and_then(|id| {
-            self.store
-                .read(cx)
-                .jumpserver_server(id)
-                .map(|server| server.secret())
-        });
+        let saved = self
+            .saved_secret_in_use(cx)
+            .then(|| {
+                self.chosen
+                    .and_then(|id| self.store.read(cx).jumpserver_server(id))
+                    .map(|server| server.secret())
+            })
+            .flatten();
         FormSnapshot {
             base_url: self.url.read(cx).value().trim().to_string(),
             password_auth: self.password_auth,
@@ -400,16 +454,6 @@ impl JumpServerDialog {
             .filter(|(_, selected)| **selected)
             .map(|(org, _)| Some(org.clone()))
             .collect()
-    }
-
-    /// The organization of the account that a saved source is for, when
-    /// one is picked: the org step starts on it, since that is the one the
-    /// user last cared about.
-    fn chosen_source_org(&self, cx: &App) -> Option<String> {
-        let server = self
-            .chosen
-            .and_then(|id| self.store.read(cx).jumpserver_server(id))?;
-        server.org.as_ref().map(|org| org.to_string())
     }
 
     /// Connect: verify the credentials and list the organizations. One
@@ -455,17 +499,10 @@ impl JumpServerDialog {
             Ok((orgs, secret)) => {
                 self.login_secret = Some(secret);
                 self.orgs = orgs;
-                // The org step starts on the picked source's organization,
-                // or on the first: a second one is one click away.
-                let remembered = self.chosen_source_org(cx);
-                self.org_selected = self
-                    .orgs
-                    .iter()
-                    .map(|org| Some(&org.id) == remembered.as_ref())
-                    .collect();
-                if !self.org_selected.iter().any(|selected| *selected)
-                    && let Some(first) = self.org_selected.first_mut()
-                {
+                // The org step starts on the first organization; the others
+                // are a click away.
+                self.org_selected = vec![false; self.orgs.len()];
+                if let Some(first) = self.org_selected.first_mut() {
                     *first = true;
                 }
                 if self.orgs.is_empty() {
@@ -499,11 +536,11 @@ impl JumpServerDialog {
         }
         let snapshot = self.form_snapshot(cx);
         self.multi_org = orgs.len() > 1;
-        // A source this bastion already has for a ticked organization gets
-        // the secret that just logged in, before anything is read: reading
-        // an organization again is also how a source imported before its
-        // secret was kept is repaired, with no row left to import.
-        self.remember_secrets(&orgs, cx);
+        // A source this bastion already has gets the secret that just
+        // logged in, before anything is read: reading an organization again
+        // is also how a source imported before its secret was kept is
+        // repaired, with no row left to import.
+        self.remember_secrets(cx);
         // What each organization's source has hosts of already: computed
         // now, from the sources as they stand before this import.
         self.saved.clear();
@@ -527,6 +564,7 @@ impl JumpServerDialog {
         self.rows.clear();
         self.unusable = 0;
         self.disabled = 0;
+        self.tree_orgs.clear();
         self.org_errors.clear();
         self.orgs_read = 0;
         self.requests.clear();
@@ -605,25 +643,29 @@ impl JumpServerDialog {
         cx.notify();
     }
 
-    /// The assets and accounts one organization's source has hosts of
-    /// already, as `(asset, account)` with the account by its alias and by
-    /// its id: a host imported before the alias was known keeps the id.
+    /// The assets and accounts one organization has hosts of already, as
+    /// `(asset, account)` with the account by its alias and by its id: a
+    /// host imported before the alias was known keeps the id.
     fn saved_accounts(&self, org: Option<&OrgChoice>, cx: &App) -> HashSet<(String, String)> {
         let store = self.store.read(cx);
-        let draft = source_draft(self.url.read(cx).value().trim(), org);
-        let Some(server) = store
+        let org_id = org.map(|org| org.id.as_str());
+        let draft = source_draft(self.url.read(cx).value().trim());
+        let servers: HashSet<JumpServerServerId> = store
             .jumpserver_servers()
             .iter()
-            .find(|server| server.draft().is_same(&draft))
+            .filter(|server| server.draft().is_same(&draft))
             .map(|server| server.id)
-        else {
+            .collect();
+        if servers.is_empty() {
             return HashSet::new();
-        };
+        }
         store
             .hosts()
             .iter()
             .filter_map(|host| match &host.route {
-                Route::JumpServer(jump) if jump.server == server => {
+                Route::JumpServer(jump)
+                    if servers.contains(&jump.server) && jump.org.as_deref() == org_id =>
+                {
                     Some((jump.asset.to_string(), jump.account.to_string()))
                 }
                 _ => None,
@@ -631,37 +673,28 @@ impl JumpServerDialog {
             .collect()
     }
 
-    /// Write the secret that just logged in into every ticked
-    /// organization's source that already exists. A source imported before
-    /// its secret was kept has the hosts but no way to mint tokens; reading
-    /// its organization again repairs it, even when every row is 已导入.
-    fn remember_secrets(&mut self, orgs: &[Option<OrgChoice>], cx: &mut Context<Self>) {
+    /// Write the secret that just logged in into the bastion's source if it
+    /// already exists. A source imported before its secret was kept has the
+    /// hosts but no way to mint tokens; reading an organization again
+    /// repairs it, even when every row is 已导入.
+    fn remember_secrets(&mut self, cx: &mut Context<Self>) {
         let Some(secret) = self.login_secret.clone() else {
             return;
         };
         let base_url = self.url.read(cx).value().trim().to_string();
         let auth = form_auth(self, cx);
-        let mut targets = Vec::new();
-        {
+        let draft = source_draft(&base_url);
+        let target = {
             let store = self.store.read(cx);
-            for org in orgs {
-                let draft = source_draft(&base_url, org.as_ref());
-                let saved = store
-                    .jumpserver_servers()
-                    .iter()
-                    // Another account's source for the same bastion and
-                    // organization is not this login's to rewrite.
-                    .find(|saved| saved.draft().is_same(&draft) && saved.auth == auth)
-                    .map(|saved| saved.id);
-                if let Some(id) = saved
-                    && let Some(secret_ref) =
-                        store.jumpserver_server(id).map(|saved| saved.secret())
-                {
-                    targets.push(secret_ref);
-                }
-            }
-        }
-        for target in targets {
+            // Another account's source for the same bastion is not this
+            // login's to rewrite.
+            store
+                .jumpserver_servers()
+                .iter()
+                .find(|saved| saved.draft().is_same(&draft) && saved.auth == auth)
+                .map(|saved| saved.secret())
+        };
+        if let Some(target) = target {
             let value = secret.as_str().to_string();
             self.store
                 .update(cx, |store, cx| store.save_secret(target, Some(value), cx));
@@ -717,6 +750,7 @@ impl JumpServerDialog {
     fn got_tree(&mut self, org: Option<&str>, fetched: Fetched, requests: Vec<Trace>) {
         self.keep(requests);
         self.orgs_read += 1;
+        self.tree_orgs.insert(org.map(str::to_string));
         let org = self.org_choice(org).cloned();
         let prefix = match (&org, self.multi_org) {
             (Some(org), true) => Some(org.name.clone()),
@@ -924,8 +958,82 @@ impl JumpServerDialog {
                 .to_string(),
             );
         }
+        let missing = self.missing_hosts(cx);
+        if missing > 0 {
+            said.push(t!("jumpserver.preview.missing", count = missing.to_string()).to_string());
+        }
         self.error = (!said.is_empty()).then(|| SharedString::from(said.join(" ")));
         cx.notify();
+    }
+
+    /// How many hosts already imported through this bastion are no longer
+    /// offered by it: their asset is gone or disabled, its account is gone,
+    /// or their organization is one the account no longer sees. An asset
+    /// whose accounts could not be read is not counted: the read failed,
+    /// not the asset.
+    fn missing_hosts(&self, cx: &App) -> usize {
+        let store = self.store.read(cx);
+        let draft = source_draft(self.url.read(cx).value().trim());
+        let servers: HashSet<JumpServerServerId> = store
+            .jumpserver_servers()
+            .iter()
+            .filter(|server| server.draft().is_same(&draft))
+            .map(|server| server.id)
+            .collect();
+        if servers.is_empty() {
+            return 0;
+        }
+        let missing_org = if self.orgs.is_empty() {
+            0
+        } else {
+            let current: HashSet<&str> = self.orgs.iter().map(|org| org.id.as_str()).collect();
+            store
+                .hosts()
+                .iter()
+                .filter(|host| match &host.route {
+                    Route::JumpServer(jump) if servers.contains(&jump.server) => jump
+                        .org
+                        .as_deref()
+                        .is_some_and(|org| !current.contains(org)),
+                    _ => false,
+                })
+                .count()
+        };
+        let mut missing_account = 0;
+        for (org, asset, account) in &self.saved {
+            if !self.tree_orgs.contains(org) {
+                continue;
+            }
+            let entries: Vec<&Entry> = self
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.org.as_ref().map(|org| &org.id) == org.as_ref()
+                        && entry.asset.asset_id == *asset
+                })
+                .collect();
+            if entries.is_empty() {
+                // The tree does not list it: gone, disabled or no SSH.
+                missing_account += 1;
+                continue;
+            }
+            if !entries.iter().any(|entry| entry.read == Detail::Done) {
+                continue;
+            }
+            let found = entries
+                .iter()
+                .filter(|entry| entry.read == Detail::Done)
+                .any(|entry| {
+                    entry.lines.iter().any(|line| {
+                        line.account.alias.as_str() == account
+                            || line.account.id.as_str() == account
+                    })
+                });
+            if !found {
+                missing_account += 1;
+            }
+        }
+        missing_org + missing_account
     }
 
     /// Back to the organization step: an organization that held nothing is
@@ -1098,86 +1206,32 @@ impl JumpServerDialog {
                 return false;
             }
         }
-        // The sources the rows are entered through: one per organization
-        // they came from. Each is the picked source when it is that
-        // organization's, a saved one the form names the same, or a new
-        // one.
-        let mut used: Vec<Option<OrgChoice>> = Vec::new();
-        for (entry, _) in &rows {
-            let known = used.iter().any(|org| {
-                org.as_ref().map(|org| org.id.as_str())
-                    == entry.org.as_ref().map(|org| org.id.as_str())
-            });
-            if !known {
-                used.push(entry.org.clone());
-            }
-        }
-        let mut servers: HashMap<Option<String>, JumpServerServerId> = HashMap::new();
-        for org in &used {
-            let id = self.source_for_org(org.as_ref(), &base_url, cx);
-            servers.insert(org.as_ref().map(|org| org.id.clone()), id);
-        }
-        // The secret the login answered with is written into every source
-        // the rows are entered through, the picked one included: each
-        // organization mints its own tokens, so each needs its own entry.
-        // The typed field answers while the login kept it; a form whose
-        // secret is gone falls back to copying the picked source's entry.
+        // One source serves every organization the rows come from: the
+        // picked one, a saved one of this bastion and login, or a new one.
+        // Each host carries its own organization.
+        let server = self.source_for_bastion(&base_url, cx);
+        // The secret the login answered with goes into that source. The
+        // typed field answers while the login kept it; a saved source whose
+        // secret answered already holds it.
         let secret = self
             .login_secret
             .clone()
             .or_else(|| typed.clone().map(Zeroizing::new));
-        match secret {
-            Some(secret) => {
-                for id in servers.values() {
-                    let secret_ref = self
-                        .store
-                        .read(cx)
-                        .jumpserver_server(*id)
-                        .map(|saved| saved.secret());
-                    if let Some(secret_ref) = secret_ref {
-                        let value = secret.as_str().to_string();
-                        self.store.update(cx, |store, cx| {
-                            store.save_secret(secret_ref, Some(value), cx)
-                        });
-                    }
-                }
-            }
-            None => {
-                // No login secret is at hand (the dialog was driven past
-                // its form): copy the picked source's saved entry into
-                // every other organization's, or the hosts imported
-                // through them would ask for it again.
-                let origin = self.chosen.and_then(|id| {
-                    self.store
-                        .read(cx)
-                        .jumpserver_server(id)
-                        .map(|saved| saved.secret())
-                });
-                if let Some(origin) = origin {
-                    for id in servers.values().copied() {
-                        if Some(id) == self.chosen {
-                            continue;
-                        }
-                        let target = self
-                            .store
-                            .read(cx)
-                            .jumpserver_server(id)
-                            .map(|saved| saved.secret());
-                        if let Some(target) = target {
-                            self.store.update(cx, |store, cx| {
-                                store.copy_secret(origin.clone(), target, cx)
-                            });
-                        }
-                    }
-                }
-            }
+        if let Some(secret) = secret
+            && let Some(secret_ref) = self
+                .store
+                .read(cx)
+                .jumpserver_server(server)
+                .map(|saved| saved.secret())
+        {
+            let value = secret.as_str().to_string();
+            self.store.update(cx, |store, cx| {
+                store.save_secret(secret_ref, Some(value), cx)
+            });
         }
         let drafts: Vec<(HostDraft, String, Option<HostOs>)> = rows
             .iter()
-            .map(|(entry, line)| {
-                let key = entry.org.as_ref().map(|org| org.id.clone());
-                host_draft(entry, line, servers[&key])
-            })
+            .map(|(entry, line)| host_draft(entry, line, server))
             .collect();
         // Every host of the import, in one go.
         let (_, failures) = self.store.update(cx, |store, cx| {
@@ -1208,34 +1262,26 @@ impl JumpServerDialog {
         true
     }
 
-    /// The source a row's organization is entered through: the picked
-    /// source when it is that organization's (updated with the address in
-    /// the form), a saved one the form names the same, or a new one with
-    /// the form's login.
-    fn source_for_org(
-        &self,
-        org: Option<&OrgChoice>,
-        base_url: &str,
-        cx: &mut Context<Self>,
-    ) -> JumpServerServerId {
-        let org_id = org.map(|org| org.id.as_str());
-        // The picked source, when the organization is the one it was saved
-        // for: an address typed over it updates it, as before.
+    /// The source the rows are entered through: the picked source when one
+    /// is, a saved one of this bastion, or a new one. The form's address
+    /// and login (the ones that just worked) are written over it.
+    fn source_for_bastion(&self, base_url: &str, cx: &mut Context<Self>) -> JumpServerServerId {
+        let auth = form_auth(self, cx);
+        let draft = source_draft(base_url);
         if let Some(id) = self.chosen {
-            let saved = self
+            let mut draft = self
                 .store
                 .read(cx)
                 .jumpserver_server(id)
-                .map(|saved| saved.draft());
-            if let Some(mut draft) = saved.filter(|saved| saved.org.as_deref() == org_id) {
-                draft.base_url = base_url.trim().to_string().into();
-                self.store.update(cx, |store, cx| {
-                    store.update_jumpserver_server(id, draft, cx)
-                });
-                return id;
-            }
+                .map(|saved| saved.draft())
+                .unwrap_or_else(|| draft.clone());
+            draft.base_url = base_url.trim().to_string().into();
+            draft.auth = auth;
+            self.store.update(cx, |store, cx| {
+                store.update_jumpserver_server(id, draft, cx)
+            });
+            return id;
         }
-        let draft = source_draft(base_url, org);
         let saved = self
             .store
             .read(cx)
@@ -1244,18 +1290,17 @@ impl JumpServerDialog {
             .find(|saved| saved.draft().is_same(&draft))
             .map(|saved| saved.id);
         if let Some(id) = saved {
-            // The form's login is the one that just worked for this
-            // bastion and organization: a source saved with another
-            // account follows it, so its hosts log in as this one does.
+            // One source per bastion: a login typed now replaces the one it
+            // was saved with, so its hosts log in as this import does.
             let mut draft = draft;
-            draft.auth = form_auth(self, cx);
+            draft.auth = auth;
             self.store.update(cx, |store, cx| {
                 store.update_jumpserver_server(id, draft, cx)
             });
             return id;
         }
         let mut draft = draft;
-        draft.auth = form_auth(self, cx);
+        draft.auth = auth;
         self.store
             .update(cx, |store, cx| store.insert_jumpserver_server(draft, cx))
     }
@@ -1354,7 +1399,7 @@ impl JumpServerDialog {
 
     fn render_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.working.is_some();
-        let fixed = busy || self.chosen.is_some();
+        let fixed = busy;
         let plain = |state: &Entity<InputState>, id: &'static str, disabled: bool| {
             Input::new(state).id(id).small().disabled(disabled)
         };
@@ -1410,7 +1455,7 @@ impl JumpServerDialog {
             .child(
                 Field::new()
                     .label(t!("jumpserver.form.secret"))
-                    .required(self.chosen.is_none())
+                    .required(!self.saved_secret_in_use(cx))
                     .child(match self.password_auth {
                         true => secret(self, "jms-password"),
                         false => secret(self, "jms-key-secret"),
@@ -1940,23 +1985,20 @@ fn row_frame(frame: Stateful<Div>, checkbox: AnyElement, cells: [AnyElement; 6])
         .child(cell(Some(4.5), status))
 }
 
-/// The source a form names: one bastion at the organization `org`, named
-/// after its host and organization. The authentication is the caller's to
-/// fill in.
-fn source_draft(base_url: &str, org: Option<&OrgChoice>) -> JumpServerServerDraft {
-    let host = url::Url::parse(base_url)
+/// The source a form names: one bastion, named after its host. The
+/// authentication is the caller's to fill in.
+fn source_draft(base_url: &str) -> JumpServerServerDraft {
+    let name = url::Url::parse(base_url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_default();
-    let name = match org {
-        Some(org) => format!("{host} · {}", org.name),
-        None => host,
-    };
+        .and_then(|url| {
+            url.host_str()
+                .filter(|host| !host.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| base_url.trim().to_string());
     JumpServerServerDraft {
         name: name.into(),
         base_url: base_url.trim().to_string().into(),
-        org: org.map(|org| org.id.clone().into()),
-        org_name: org.map(|org| org.name.clone().into()),
         auth: JumpServerAuth::Password {
             username: String::new().into(),
         },
@@ -2108,11 +2150,17 @@ fn host_draft(
         AuthKind::NoPassword,
         None,
     )
-    .with_route(Route::JumpServer(JumpServerRoute::new(
-        server,
-        entry.asset.asset_id.clone(),
-        line.account.alias.clone(),
-    )));
+    .with_route(Route::JumpServer({
+        let route = JumpServerRoute::new(
+            server,
+            entry.asset.asset_id.clone(),
+            line.account.alias.clone(),
+        );
+        match entry.org.as_ref() {
+            Some(org) => route.with_org(org.id.clone()),
+            None => route,
+        }
+    }));
     draft.shell_only = true;
     let os = entry
         .asset
@@ -2120,15 +2168,6 @@ fn host_draft(
         .as_deref()
         .and_then(host_os_of_platform);
     (draft, line.group.clone(), os)
-}
-
-/// A saved source's label in the 源 field: its name, with the
-/// organization when it names one.
-fn source_label(name: &str, org: Option<&str>) -> String {
-    match org {
-        Some(org) => format!("{name} · {org}"),
-        None => name.to_string(),
-    }
 }
 
 /// Open the wizard, reading through `fetcher`. Once the user imports, the

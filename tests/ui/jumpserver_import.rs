@@ -267,7 +267,6 @@ async fn assets_are_imported_as_hosts_entered_through_the_bastion(cx: &mut TestA
         };
         assert_eq!(server.base_url.as_ref(), "https://jms.example.com");
         assert_eq!(server.ssh_port, 2222);
-        assert_eq!(server.org.as_deref(), Some("org-1"));
         assert!(matches!(
             &server.auth,
             JumpServerAuth::Password { username } if username.as_ref() == "admin"
@@ -280,16 +279,14 @@ async fn assets_are_imported_as_hosts_entered_through_the_bastion(cx: &mut TestA
 #[gpui_kit::test]
 async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut TestAppContext) {
     let secrets = Arc::new(InMemorySecretStore::default());
-    let mut store = HostStore::empty().with_secrets(secrets);
+    let mut store = HostStore::empty().with_secrets(secrets.clone());
     // The source and one of its assets, as an earlier import left them.
     // Through the data's own methods: the store's settle a context.
     let server = HostData::insert_jumpserver_server(
         &mut store,
         shellrs::host::JumpServerServerDraft {
-            name: "jms.example.com · 默认组织".into(),
+            name: "jms.example.com".into(),
             base_url: "https://jms.example.com".into(),
-            org: Some("org-1".into()),
-            org_name: Some("默认组织".into()),
             auth: JumpServerAuth::Password {
                 username: "admin".into(),
             },
@@ -306,9 +303,9 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
             AuthKind::NoPassword,
             None,
         )
-        .with_route(Route::JumpServer(JumpServerRoute::new(
-            server, "asset-1", "acc-root",
-        ))),
+        .with_route(Route::JumpServer(
+            JumpServerRoute::new(server, "asset-1", "acc-root").with_org("org-1"),
+        )),
     );
     let (handle, workspace) = open_workspace_with_store(cx, store);
     open_wizard(cx, handle, &workspace, FakeBastion::stored());
@@ -340,6 +337,19 @@ async fn a_row_of_an_already_imported_account_is_not_offered_again(cx: &mut Test
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         assert_eq!(store.jumpserver_servers().len(), 1, "no twin source");
+        let saved = store.jumpserver_server(server).unwrap();
+        assert!(matches!(
+            &saved.auth,
+            JumpServerAuth::Password { username } if username.as_ref() == "admin"
+        ));
+        assert_eq!(
+            secrets
+                .get(&saved.secret())
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("the-password")
+        );
     });
 }
 
@@ -439,43 +449,35 @@ async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppCon
         let hosts = store.hosts();
         let names: Vec<&str> = hosts.iter().map(|host| host.name.as_ref()).collect();
         assert_eq!(names.len(), 3, "{names:?}");
-        let servers = store.jumpserver_servers();
-        assert_eq!(servers.len(), 2, "{servers:?}");
-        let mut orgs: Vec<&str> = servers.iter().filter_map(|s| s.org.as_deref()).collect();
-        orgs.sort();
-        assert_eq!(orgs, ["org-1", "org-2"]);
-        // Every organization's source carries the password that logged in:
-        // a host of any of them can mint its own token.
-        for server in servers {
-            assert_eq!(
-                secrets
-                    .get(&server.secret())
-                    .unwrap()
-                    .as_deref()
-                    .map(String::as_str),
-                Some("the-password"),
-                "{}",
-                server
-                    .org
-                    .as_deref()
-                    .unwrap_or("the session's own organization")
-            );
-        }
+        // Both organizations share one saved source, which carries the
+        // password that logged in so any host can mint its own token.
+        let [server] = store.jumpserver_servers() else {
+            panic!("{:?}", store.jumpserver_servers());
+        };
+        assert_eq!(server.base_url.as_ref(), "https://jms.example.com");
+        assert_eq!(
+            secrets
+                .get(&server.secret())
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("the-password")
+        );
         for host in hosts {
             let Route::JumpServer(jump) = &host.route else {
                 panic!("{:?}", host.route);
             };
-            let server = store.jumpserver_server(jump.server).unwrap();
+            assert_eq!(jump.server, server.id);
             match host.name.as_ref() {
                 "web-01（root）" | "db-01" => {
-                    assert_eq!(server.org.as_deref(), Some("org-1"));
+                    assert_eq!(jump.org.as_deref(), Some("org-1"));
                     assert_eq!(
                         store.group_path(host.group.unwrap()),
                         "默认组织 / 生产 / 华东"
                     );
                 }
                 "api-01" => {
-                    assert_eq!(server.org.as_deref(), Some("org-2"));
+                    assert_eq!(jump.org.as_deref(), Some("org-2"));
                     assert_eq!(store.group_path(host.group.unwrap()), "生产 / 测试 / 华南");
                 }
                 other => panic!("unexpected host {other}"),
@@ -496,10 +498,8 @@ async fn reading_an_organization_again_repairs_its_missing_secret(cx: &mut TestA
     let server = HostData::insert_jumpserver_server(
         &mut store,
         shellrs::host::JumpServerServerDraft {
-            name: "jms.example.com · 默认组织".into(),
+            name: "jms.example.com".into(),
             base_url: "https://jms.example.com".into(),
-            org: Some("org-1".into()),
-            org_name: Some("默认组织".into()),
             auth: JumpServerAuth::Password {
                 username: "admin".into(),
             },
@@ -516,9 +516,9 @@ async fn reading_an_organization_again_repairs_its_missing_secret(cx: &mut TestA
             AuthKind::NoPassword,
             None,
         )
-        .with_route(Route::JumpServer(JumpServerRoute::new(
-            server, "asset-1", "acc-root",
-        ))),
+        .with_route(Route::JumpServer(
+            JumpServerRoute::new(server, "asset-1", "acc-root").with_org("org-1"),
+        )),
     );
     assert!(
         secrets
@@ -544,6 +544,221 @@ async fn reading_an_organization_again_repairs_its_missing_secret(cx: &mut TestA
             Some("the-password"),
             "the read repaired the source's secret"
         );
+    });
+}
+
+/// A saved source is picked from the form, and the secret saved with it
+/// answers the login without typing it again.
+#[gpui_kit::test]
+async fn a_saved_source_uses_its_saved_secret(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    let server = HostData::insert_jumpserver_server(
+        &mut store,
+        shellrs::host::JumpServerServerDraft {
+            name: "jms.example.com".into(),
+            base_url: "https://jms.example.com".into(),
+            auth: JumpServerAuth::AccessKey {
+                id: "key-id".into(),
+            },
+            ssh_port: 2222,
+        },
+    );
+    let secret = store.jumpserver_server(server).unwrap().secret();
+    HostData::save_secret(&mut store, secret, Some("key-secret".into()));
+    for job in HostData::take_secret_jobs(&mut store) {
+        HostData::secret_done(&mut store, job.run());
+    }
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
+    in_frame(cx, handle, |window, cx| window.click("jms-source", cx));
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("jms-url").value(),
+            Some("https://jms.example.com")
+        );
+        assert_eq!(window.find("jms-key-id").value(), Some("key-id"));
+    });
+    in_frame(cx, handle, |window, cx| window.click("jms-connect", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-next").is_some()
+    })
+    .await;
+}
+
+/// A source saved with an API key can be used with a username and password
+/// instead: the login stays editable, the saved key is not reused for it,
+/// and the import stores the new login on the same source.
+#[gpui_kit::test]
+async fn a_saved_sources_login_can_be_switched_to_password(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets.clone());
+    let server = HostData::insert_jumpserver_server(
+        &mut store,
+        shellrs::host::JumpServerServerDraft {
+            name: "jms.example.com".into(),
+            base_url: "https://jms.example.com".into(),
+            auth: JumpServerAuth::AccessKey {
+                id: "key-id".into(),
+            },
+            ssh_port: 2222,
+        },
+    );
+    let secret = store.jumpserver_server(server).unwrap().secret();
+    HostData::save_secret(&mut store, secret, Some("key-secret".into()));
+    for job in HostData::take_secret_jobs(&mut store) {
+        HostData::secret_done(&mut store, job.run());
+    }
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
+    in_frame(cx, handle, |window, cx| window.click("jms-source", cx));
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("jms-key-id").value(), Some("key-id"));
+    });
+    // 认证方式: username and password instead of the saved API key. The
+    // list opens on its first item, 账号密码.
+    in_frame(cx, handle, |window, cx| window.click("jms-auth", cx));
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        window.click("jms-user", cx);
+        window.press("secondary-a", cx);
+        window.input("admin", cx);
+        window.click("jms-connect", cx);
+    });
+    // The saved API key secret does not answer for the password login: the
+    // secret has to be typed.
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-error").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window
+                .find("jms-error")
+                .label()
+                .is_some_and(|error| error.contains("请输入密码")),
+            "the secret is asked for again"
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("jms-password", cx);
+        window.input("the-password", cx);
+        window.click("jms-connect", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-next").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| window.click("jms-next", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find(("jms-status", 0usize)).is_some()
+    })
+    .await;
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let servers = store.jumpserver_servers();
+        assert_eq!(servers.len(), 1);
+        let server = &servers[0];
+        assert!(matches!(
+            &server.auth,
+            JumpServerAuth::Password { username } if username.as_ref() == "admin"
+        ));
+        assert_eq!(
+            secrets
+                .get(&server.secret())
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("the-password")
+        );
+        let host = &store.hosts()[0];
+        let Route::JumpServer(jump) = &host.route else {
+            panic!("{:?}", host.route);
+        };
+        assert_eq!(jump.server, server.id);
+        assert_eq!(jump.org.as_deref(), Some("org-1"));
+    });
+}
+
+/// A host imported through the bastion whose asset or organization is no
+/// longer offered is not touched by a later import, and the table says how
+/// many such hosts there are.
+#[gpui_kit::test]
+async fn hosts_gone_from_the_bastion_are_reported_and_left_alone(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    let server = HostData::insert_jumpserver_server(
+        &mut store,
+        shellrs::host::JumpServerServerDraft {
+            name: "jms.example.com".into(),
+            base_url: "https://jms.example.com".into(),
+            auth: JumpServerAuth::Password {
+                username: "admin".into(),
+            },
+            ssh_port: 2222,
+        },
+    );
+    for (name, asset, org) in [
+        ("gone-01", "asset-gone", "org-1"),
+        ("old-org-01", "asset-1", "org-gone"),
+    ] {
+        HostData::insert(
+            &mut store,
+            shellrs::host::HostDraft::new(name, "10.0.1.9", 22, "root", AuthKind::NoPassword, None)
+                .with_route(Route::JumpServer(
+                    JumpServerRoute::new(server, asset, "acc-root").with_org(org),
+                )),
+        );
+    }
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_wizard(cx, handle, &workspace, FakeBastion::stored());
+    fill_form(cx, handle);
+    read_rows(cx, handle).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-error").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window
+                .find("jms-error")
+                .label()
+                .is_some_and(|error| error.contains("2 台已导入的主机")),
+            "the table says how many imported hosts are gone"
+        );
+    });
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let names: Vec<&str> = store
+            .hosts()
+            .iter()
+            .map(|host| host.name.as_ref())
+            .collect();
+        assert_eq!(names, ["gone-01", "old-org-01"], "nothing was removed");
     });
 }
 
