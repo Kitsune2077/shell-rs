@@ -1206,6 +1206,68 @@ async fn syncing_adds_updates_and_removes_hosts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn syncing_keeps_the_system_the_probe_found(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    let server = saved_source(
+        &mut store,
+        "jms.example.com",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        Some("the-password"),
+    );
+    let id = routed_host(
+        &mut store, server, "web-01", "10.0.1.1", 22, "root", "asset-1", "acc-root", "org-1",
+    );
+    // The first connection probed the distribution; the bastion's platform
+    // only says Linux, which matches it and is no change.
+    HostData::set_host_os(&mut store, id, Some(HostOs::Alpine));
+    let linux = asset("asset-1", "web-01", "10.0.1.1", "Linux");
+    let stored = FakeBastion::stored();
+    let mut details = stored.details.clone();
+    details[0] = (
+        "asset-1".into(),
+        Ok(AssetRow {
+            accounts: vec![account("acc-root", "root")],
+            ssh_port: Some(22),
+            ..linux.clone()
+        }),
+    );
+    let fetcher = FakeBastion {
+        orgs: vec![OrgChoice {
+            id: "org-1".into(),
+            name: "默认组织".into(),
+        }],
+        tree: Fetched {
+            nodes: vec![OrgNode {
+                id: "node-1".into(),
+                path: "生产/华东".into(),
+            }],
+            assets: vec![linux],
+        },
+        details,
+        ..stored
+    };
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_sync(cx, handle, &workspace, fetcher);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-sync-summary").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let summary = window.find("jms-sync-summary");
+        let summary = summary.label().unwrap_or_default();
+        assert!(summary.contains("没有需要变更"), "{summary}");
+    });
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        assert_eq!(store.host(id).unwrap().os, Some(HostOs::Alpine));
+    });
+}
+
+#[gpui_kit::test]
 async fn syncing_lets_the_user_pick_one_of_several_sources(cx: &mut TestAppContext) {
     let secrets = Arc::new(InMemorySecretStore::default());
     let mut store = HostStore::empty().with_secrets(secrets);

@@ -868,11 +868,12 @@ fn update_for_host(
         changed = true;
     }
     let desired_os = asset.platform.as_deref().and_then(host_os_of_platform);
-    let os = if desired_os.is_some() && host.os != desired_os {
-        changed = true;
-        desired_os
-    } else {
-        None
+    let os = match desired_os {
+        Some(desired) if !os_satisfies(host.os, desired) => {
+            changed = true;
+            Some(desired)
+        }
+        _ => None,
     };
     changed.then(|| UpdatedHost {
         id: host.id,
@@ -880,6 +881,17 @@ fn update_for_host(
         draft,
         os,
     })
+}
+
+/// Whether a host already marked `current` matches what the bastion's
+/// platform names. A plain Linux platform covers every distribution, so a
+/// more exact mark the system probe found after connecting (Ubuntu, Alpine,
+/// …) is kept instead of being reported as a change back to Linux.
+fn os_satisfies(current: Option<HostOs>, desired: HostOs) -> bool {
+    match current {
+        Some(current) => current == desired || (desired == HostOs::Linux && current.is_linux()),
+        None => false,
+    }
 }
 
 /// The group path an asset's new host is placed in: the tree's path, with
