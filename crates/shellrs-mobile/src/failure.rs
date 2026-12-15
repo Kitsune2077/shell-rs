@@ -873,6 +873,10 @@ pub enum SftpError {
     NotAFolder {
         path: String,
     },
+    JumpServerSftpOutsideRoot {
+        root: String,
+        path: String,
+    },
     SyncToRoot,
     /// A dropped batch waits `seconds` before try `attempt` of 3.
     ReconnectIn {
@@ -912,6 +916,12 @@ impl From<&ssh::sftp::SftpError> for SftpError {
                 Self::RemoteFolderMissing { path: path.clone() }
             }
             ssh::sftp::SftpError::NotAFolder { path } => Self::NotAFolder { path: path.clone() },
+            ssh::sftp::SftpError::JumpServerSftpOutsideRoot { root, path } => {
+                Self::JumpServerSftpOutsideRoot {
+                    root: root.clone(),
+                    path: path.clone(),
+                }
+            }
             ssh::sftp::SftpError::SyncToRoot => Self::SyncToRoot,
             ssh::sftp::SftpError::ReconnectIn { seconds, attempt } => Self::ReconnectIn {
                 seconds: *seconds,

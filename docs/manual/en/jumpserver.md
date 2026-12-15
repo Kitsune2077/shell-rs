@@ -66,6 +66,7 @@ The dialog reads first and lists how many hosts will be added, updated and remov
 
 - **Double-click** opens a terminal, as for any host, with tabs, recording, snippets, broadcast and the rest.
 - **SFTP** (Open SFTP from the tab's menu, or ⌘⇧F) opens a connection of its own through the bastion: browsing, upload, download and resuming all work — provided the asset serves SFTP on the bastion (a Linux host made in the web UI has the sftp protocol by default; one made through the API with SSH alone does not). Without it the bastion refuses an SFTP token and the SFTP tab cannot connect; the terminal is unaffected.
+- **SFTP root**: koko roots its SFTP sessions at the asset platform's SFTP home — `/tmp` on a stock Linux platform, changeable in the bastion's platform settings. Every SFTP client therefore sees only that directory; ShellRS's SFTP tab shows it as `/`. The external CLI takes the asset's own paths (`/tmp/app.tar.gz`, say) and translates them under that root; a path outside it (`/opt/app`, unless the platform's home is set to `/` on the bastion) is refused with a clear message.
 - The **external CLI**'s `shellrs exec <host-id> "<command>"`, `upload`, `download` and `sync` all work.
 - **Test connection** mints a token first, and says what the bastion refused when it does.
 - Editing the host renames it, moves it, or changes its notes; its connection shows as 经 JumpServer / Through JumpServer and cannot be switched to direct here. To change the way, import it again.

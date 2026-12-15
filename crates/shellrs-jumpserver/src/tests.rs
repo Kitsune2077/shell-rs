@@ -898,3 +898,48 @@ async fn debug_never_shows_a_secret() {
     let shown = format!("{auth:?}");
     assert!(!shown.contains("hunter3"), "{shown}");
 }
+
+#[test]
+fn the_sftp_home_is_read_from_the_asset_platform() {
+    let home = |protocols: serde_json::Value| -> Option<String> {
+        let detail: crate::model::AssetDetail = serde_json::from_value(serde_json::json!({
+            "permed_protocols": protocols,
+            "permed_accounts": [],
+        }))
+        .unwrap();
+        detail.sftp_home()
+    };
+    assert_eq!(
+        home(serde_json::json!([
+            {"name": "sftp", "port": 22, "setting": {"sftp_home": "/tmp"}}
+        ])),
+        Some("/tmp".into())
+    );
+    assert_eq!(
+        home(serde_json::json!([
+            {"name": "sftp", "port": 22, "setting": {"sftp_home": "/data/"}}
+        ])),
+        Some("/data".into())
+    );
+    assert_eq!(
+        home(serde_json::json!([
+            {"name": "sftp", "port": 22, "setting": {"sftp_home": "/"}}
+        ])),
+        Some("/".into())
+    );
+    // Koko roots at /tmp when the platform lists no sftp protocol.
+    assert_eq!(
+        home(serde_json::json!([{"name": "ssh", "port": 22}])),
+        Some("/tmp".into())
+    );
+    // Home-directory and variable settings are not named by the API.
+    for value in ["", "home", "~", "${HOME}", "/srv/${USER}"] {
+        assert_eq!(
+            home(serde_json::json!([
+                {"name": "sftp", "port": 22, "setting": {"sftp_home": value}}
+            ])),
+            None,
+            "{value:?}"
+        );
+    }
+}

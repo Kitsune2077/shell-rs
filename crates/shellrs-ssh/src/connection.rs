@@ -187,7 +187,7 @@ impl SshConnector {
     ) -> Result<(SshHandle, String, mpsc::UnboundedReceiver<ForwardedTcpip>)> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let (handle, fingerprint) = self
-            .connect_inner(config, broker, &self.secrets, Some(sender))
+            .connect_inner(config, broker, &self.secrets, Some(sender), None)
             .await?;
         Ok((handle, fingerprint, receiver))
     }
@@ -204,7 +204,24 @@ impl SshConnector {
         broker: Arc<SshPrompts>,
         secrets: &SharedSecretSource,
     ) -> Result<(client::Handle<SshClientHandler>, String)> {
-        self.connect_inner(config, broker, secrets, None).await
+        self.connect_inner(config, broker, secrets, None, None)
+            .await
+    }
+
+    /// Same as [`Self::connect`], also reporting the directory a JumpServer
+    /// bastion's SFTP server is rooted at on the asset (koko chroots an
+    /// SFTP session to the platform's `sftp_home`), when the route goes
+    /// through one.
+    pub(crate) async fn connect_for_sftp(
+        &self,
+        config: &SshConnectionConfig,
+        broker: Arc<SshPrompts>,
+    ) -> Result<(client::Handle<SshClientHandler>, String, Option<String>)> {
+        let mut sftp_home = None;
+        let (handle, fingerprint) = self
+            .connect_inner(config, broker, &self.secrets, None, Some(&mut sftp_home))
+            .await?;
+        Ok((handle, fingerprint, sftp_home))
     }
 
     async fn connect_inner(
@@ -213,6 +230,7 @@ impl SshConnector {
         broker: Arc<SshPrompts>,
         secrets: &SharedSecretSource,
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
+        sftp_home: Option<&mut Option<String>>,
     ) -> Result<(client::Handle<SshClientHandler>, String)> {
         let login = &config.login;
         if let LoginRoute::ProxyCommand(proxy) = &login.route {
@@ -222,7 +240,7 @@ impl SshConnector {
         }
         if let LoginRoute::JumpServer(JumpServerAccess::Bastion(jump)) = &login.route {
             return self
-                .through_jumpserver(jump, login, &broker, secrets, forwarded)
+                .through_jumpserver(jump, login, &broker, secrets, forwarded, sftp_home)
                 .await;
         }
         let tunnel = self
@@ -289,8 +307,13 @@ impl SshConnector {
         broker: &Arc<SshPrompts>,
         secrets: &SharedSecretSource,
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
+        sftp_home: Option<&mut Option<String>>,
     ) -> Result<(SshHandle, String)> {
-        let token = mint_jumpserver_token(jump, secrets).await?;
+        let want_sftp_home = sftp_home.is_some();
+        let (token, home) = mint_jumpserver_token(jump, secrets, want_sftp_home).await?;
+        if let (Some(slot), Some(home)) = (sftp_home, home) {
+            *slot = Some(home);
+        }
         let mut token_login = login.clone();
         token_login.host = jump.host.clone();
         token_login.port = jump.terminal_port;
@@ -531,7 +554,8 @@ impl SshConnector {
                 // onward is allowed there is the bastion's say. Boxed: the
                 // way it opens goes by `open_route`, which comes back here.
                 LoginRoute::JumpServer(JumpServerAccess::Bastion(jump)) => {
-                    Box::pin(self.through_jumpserver(jump, hop, broker, secrets, None)).await?
+                    Box::pin(self.through_jumpserver(jump, hop, broker, secrets, None, None))
+                        .await?
                 }
                 LoginRoute::JumpServer(JumpServerAccess::SourceGone) => {
                     bail!(RouteFailure::JumpServerSourceGone)
@@ -1318,7 +1342,8 @@ const JUMPSERVER_USER_AGENT: &str = "ShellRS";
 async fn mint_jumpserver_token(
     jump: &JumpServerLogin,
     secrets: &SharedSecretSource,
-) -> Result<shellrs_jumpserver::ConnectionToken> {
+    with_sftp_home: bool,
+) -> Result<(shellrs_jumpserver::ConnectionToken, Option<String>)> {
     let saved = read_secret(secrets, &jump.secret).await.ok_or_else(|| {
         anyhow!(RouteFailure::JumpServer {
             problem: JumpServerProblem::NoSecret,
@@ -1352,6 +1377,7 @@ async fn mint_jumpserver_token(
             problem: JumpServerProblem::of(error),
         })
     };
+    let mut sftp_home = None;
     let token = match client
         .create_connection_token(&jump.asset, &jump.account, protocol)
         .await
@@ -1363,10 +1389,9 @@ async fn mint_jumpserver_token(
             // this client knew that may hold the other name. The asset's
             // detail names both: one retry with the alias the server
             // itself uses.
-            let alias = client
-                .asset_detail(&jump.asset)
-                .await
-                .ok()
+            let detail = client.asset_detail(&jump.asset).await.ok();
+            let alias = detail
+                .as_ref()
                 .and_then(|detail| {
                     detail
                         .accounts
@@ -1380,16 +1405,31 @@ async fn mint_jumpserver_token(
                 })
                 .filter(|alias| alias != &jump.account);
             match alias {
-                Some(alias) => client
-                    .create_connection_token(&jump.asset, &alias, protocol)
-                    .await
-                    .map_err(problem)?,
+                Some(alias) => {
+                    if with_sftp_home && jump.sftp {
+                        sftp_home = detail.as_ref().and_then(|detail| detail.sftp_home());
+                    }
+                    client
+                        .create_connection_token(&jump.asset, &alias, protocol)
+                        .await
+                        .map_err(problem)?
+                }
                 None => return Err(problem(error)),
             }
         }
         Err(error) => return Err(problem(error)),
     };
-    Ok(token)
+    // koko chroots an SFTP session to the platform's sftp_home; the asset
+    // detail names it. A failure to read it leaves the root unknown rather
+    // than failing the connection.
+    if with_sftp_home && jump.sftp && sftp_home.is_none() {
+        sftp_home = client
+            .asset_detail(&jump.asset)
+            .await
+            .ok()
+            .and_then(|detail| detail.sftp_home());
+    }
+    Ok((token, sftp_home))
 }
 
 /// Log in as `login`. A password the user typed is told to `secrets` once

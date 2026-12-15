@@ -323,12 +323,24 @@ fn default_true() -> bool {
     true
 }
 
-/// A protocol an asset serves, with its port.
+/// A protocol an asset serves, with its port and settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Protocol {
     pub name: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default)]
+    pub setting: ProtocolSetting,
+}
+
+/// The settings of one protocol on the asset's platform.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ProtocolSetting {
+    /// Where the platform roots an SFTP session; koko reads this as its
+    /// chroot, defaulting to `/tmp` when the platform lists no `sftp`
+    /// protocol.
+    #[serde(default)]
+    pub sftp_home: String,
 }
 
 fn default_port() -> u16 {
@@ -396,6 +408,35 @@ impl AssetDetail {
             .iter()
             .find(|protocol| protocol.name.eq_ignore_ascii_case("ssh"))
             .map(|protocol| protocol.port)
+    }
+
+    /// The directory koko roots an SFTP session at on the asset (the
+    /// platform's `sftp_home`), as an absolute path. `None` when koko uses
+    /// the login's home directory, whose path the API does not name, or
+    /// when the setting expands a variable this client cannot fill in. A
+    /// platform that lists no `sftp` protocol gets koko's own default,
+    /// `/tmp`.
+    pub fn sftp_home(&self) -> Option<String> {
+        let raw = match self
+            .protocols
+            .iter()
+            .find(|protocol| protocol.name.eq_ignore_ascii_case("sftp"))
+        {
+            Some(protocol) => protocol.setting.sftp_home.trim(),
+            None => "/tmp",
+        };
+        if raw.is_empty() || raw.eq_ignore_ascii_case("home") || raw == "~" || raw.contains("${") {
+            return None;
+        }
+        let rooted = match raw.starts_with('/') {
+            true => raw.to_string(),
+            false => format!("/{raw}"),
+        };
+        let trimmed = rooted.trim_end_matches('/');
+        Some(match trimmed {
+            "" => "/".to_string(),
+            path => path.to_string(),
+        })
     }
 }
 

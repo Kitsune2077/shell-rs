@@ -634,3 +634,214 @@ async fn sftp_version(stream: &mut (dyn ChannelStream + '_)) -> Result<u32> {
     stream.read_exact(&mut rest).await?;
     Ok(u32::from_be_bytes(rest[..4].try_into().unwrap()))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs SHELLRS_TEST_JMS_URL, _USER, _PASSWORD, _KOKO, _HOST and _ACCOUNT"]
+async fn a_real_bastion_sftp_round_trips_asset_paths() {
+    let Ok(base_url) = std::env::var("SHELLRS_TEST_JMS_URL") else {
+        return;
+    };
+    let user = std::env::var("SHELLRS_TEST_JMS_USER").unwrap();
+    let password = std::env::var("SHELLRS_TEST_JMS_PASSWORD").unwrap();
+    let koko = std::env::var("SHELLRS_TEST_JMS_KOKO").unwrap();
+    let (koko_host, koko_port) = koko.rsplit_once(':').expect("host:port");
+    let target = std::env::var("SHELLRS_TEST_JMS_HOST").unwrap();
+    let account = std::env::var("SHELLRS_TEST_JMS_ACCOUNT").unwrap();
+    let mut client = shellrs_jumpserver::JumpServerClient::new(&base_url, "ShellRS test").unwrap();
+    client.set_auth(shellrs_jumpserver::Auth::Password {
+        username: user.clone(),
+        password: Zeroizing::new(password.clone()),
+    });
+    let assets = client.assets().await.unwrap();
+    let mut picked = None;
+    for asset in &assets {
+        let Ok(detail) = client.asset_detail(&asset.id).await else {
+            continue;
+        };
+        if asset.address != target || detail.ssh_port().is_none() {
+            continue;
+        }
+        if let Some(found) = detail.accounts.iter().find(|one| {
+            one.username == account || one.name == account || one.token_name() == account
+        }) {
+            picked = Some((asset.id.clone(), found.token_name().to_string()));
+            break;
+        }
+    }
+    let (asset, account) = picked.expect("asset at target");
+    struct Live(String);
+    impl SecretSource for Live {
+        fn secret(&self, _: &SecretRef) -> Result<Option<Zeroizing<String>>> {
+            Ok(Some(Zeroizing::new(self.0.clone())))
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let jump = JumpServerLogin {
+        base_url,
+        host: koko_host.into(),
+        terminal_port: koko_port.parse().unwrap(),
+        org: None,
+        asset,
+        account: account.clone(),
+        sftp: false,
+        auth: JumpServerAuth::Password {
+            username: user.clone(),
+        },
+        secret: SecretRef::jumpserver("live"),
+    };
+    let login = HostLogin::new(&target, 22, &account, LoginMethod::NoPassword).with_route(
+        LoginRoute::JumpServer(JumpServerAccess::Bastion(Box::new(jump))),
+    );
+    let connector = SshConnector::new(data.path().join("known_hosts"), Arc::new(Live(password)))
+        .with_agent(AgentLocation::None)
+        .with_default_key_dir(None);
+
+    let worker = crate::sftp::SftpWorker::new(
+        connector,
+        crate::sftp::SftpRoute::Login(login.as_sftp()),
+        data.path().join("upload-resume"),
+        data.path().join("download-resume"),
+    );
+    let (commands, command_rx) = async_channel::unbounded();
+    let (event_tx, events) = async_channel::unbounded();
+    let run = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(worker.run(command_rx, crate::sftp::EventSink::channel(event_tx)))
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await.unwrap() {
+                crate::sftp::EngineEvent::Connected { .. } => break,
+                crate::sftp::EngineEvent::Disconnected(why) => {
+                    panic!("SFTP login failed: {why:?}")
+                }
+                crate::sftp::EngineEvent::Prompt(prompt) => {
+                    let _ = commands.try_send(crate::sftp::SftpCommand::PromptReply {
+                        request_id: prompt.request_id(),
+                        reply: crate::ConnectionPromptReply::TrustAndSave,
+                    });
+                }
+                crate::sftp::EngineEvent::Notice(why) => eprintln!("[live] notice: {why}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("connected in time");
+
+    let name = format!("shellrs-live-{}.txt", uuid::Uuid::new_v4());
+    let remote = crate::sftp::RemotePath::new(format!("/tmp/{name}")).unwrap();
+    let content = b"shellrs through jumpserver sftp";
+    let local_file = data.path().join("upload.txt");
+    tokio::fs::write(&local_file, content).await.unwrap();
+    commands
+        .send(crate::sftp::SftpCommand::Upload(
+            crate::sftp::UploadRequest::scp(local_file, remote.clone()),
+        ))
+        .await
+        .unwrap();
+    let progress = live_transfer(&commands, &events).await;
+    eprintln!(
+        "[live] upload phase {:?} succeeded {} failed {} details {:?}",
+        progress.phase(),
+        progress.succeeded(),
+        progress.failed(),
+        progress.details()
+    );
+    assert_eq!(
+        progress.phase(),
+        crate::sftp::TransferPhase::Completed,
+        "{:?}",
+        progress.details()
+    );
+    assert_eq!(progress.succeeded(), 1);
+
+    let downloads = data.path().join("downloads");
+    tokio::fs::create_dir_all(&downloads).await.unwrap();
+    let target = downloads.join("roundtrip.txt");
+    commands
+        .send(crate::sftp::SftpCommand::Download(
+            crate::sftp::DownloadRequest::scp(remote, target.clone()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let progress = live_transfer(&commands, &events).await;
+    assert_eq!(
+        progress.phase(),
+        crate::sftp::TransferPhase::Completed,
+        "{:?}",
+        progress.details()
+    );
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), content);
+
+    // A path outside the bastion's SFTP root is named for what it is.
+    let outside = crate::sftp::RemotePath::new("/etc/hosts").unwrap();
+    commands
+        .send(crate::sftp::SftpCommand::Download(
+            crate::sftp::DownloadRequest::scp(outside, downloads.join("hosts")).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let progress = live_transfer(&commands, &events).await;
+    assert_eq!(progress.phase(), crate::sftp::TransferPhase::Stopped);
+    let reason = progress.details()[0].reason().expect("the reason");
+    assert!(
+        matches!(
+            reason.error().downcast_ref::<crate::sftp::SftpError>(),
+            Some(crate::sftp::SftpError::JumpServerSftpOutsideRoot { root, path })
+                if root == "/tmp" && path == "/etc/hosts"
+        ),
+        "{reason:#}"
+    );
+
+    let _ = commands.try_send(crate::sftp::SftpCommand::Shutdown);
+    let _ = run.await;
+}
+
+/// Wait for a CLI transfer on the live worker to finish, answering no
+/// questions and reporting what it ended with.
+async fn live_transfer(
+    commands: &async_channel::Sender<crate::sftp::SftpCommand>,
+    events: &async_channel::Receiver<crate::sftp::EngineEvent>,
+) -> crate::sftp::TransferProgress {
+    loop {
+        match events.recv().await.unwrap() {
+            crate::sftp::EngineEvent::Progress(progress)
+                if matches!(
+                    progress.phase(),
+                    crate::sftp::TransferPhase::Completed | crate::sftp::TransferPhase::Stopped
+                ) =>
+            {
+                loop {
+                    match events.recv().await.unwrap() {
+                        crate::sftp::EngineEvent::Idle => break,
+                        crate::sftp::EngineEvent::Notice(why) => eprintln!("[live] notice: {why}"),
+                        _ => {}
+                    }
+                }
+                return progress;
+            }
+            crate::sftp::EngineEvent::Question(question) => {
+                let _ = commands.try_send(crate::sftp::SftpCommand::Answer {
+                    request_id: question.id(),
+                    answer: crate::sftp::TransferAnswer::new(
+                        crate::sftp::TransferChoice::Overwrite,
+                        false,
+                    ),
+                });
+            }
+            crate::sftp::EngineEvent::Prompt(prompt) => {
+                let _ = commands.try_send(crate::sftp::SftpCommand::PromptReply {
+                    request_id: prompt.request_id(),
+                    reply: crate::ConnectionPromptReply::TrustAndSave,
+                });
+            }
+            crate::sftp::EngineEvent::Notice(why) => eprintln!("[live] notice: {why}"),
+            crate::sftp::EngineEvent::Disconnected(why) => panic!("disconnected: {why:?}"),
+            _ => {}
+        }
+    }
+}
