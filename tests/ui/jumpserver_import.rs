@@ -3,7 +3,7 @@
 //! and the assets, and adds them as hosts entered through it.
 
 use shellrs::app::ImportJumpServer;
-use shellrs::host::{AuthKind, HostData, JumpServerAuth, JumpServerRoute, Route};
+use shellrs::host::{AuthKind, HostData, HostOs, JumpServerAuth, JumpServerRoute, Route};
 use shellrs::jumpserver::{
     AccountRow, AssetRow, Credentials, FetchError, Fetched, JumpServerFetch, OrgChoice, OrgNode,
     Read, Reading,
@@ -378,6 +378,7 @@ async fn several_organizations_are_read_and_imported_at_once(cx: &mut TestAppCon
         Ok(AssetRow {
             accounts: vec![account("acc-root", "root")],
             ssh_port: Some(22),
+            nodes: vec!["node-2".into()],
             ..asset("asset-3", "api-01", "10.0.2.1", "Ubuntu")
         }),
     ));
@@ -993,6 +994,342 @@ async fn connecting_with_the_real_api_fails_to_reach_the_host_rather_than_panick
         window.try_find("jms-error").is_some()
     })
     .await;
+}
+
+/// Open the sync dialog with the fake bastion reading it.
+fn open_sync(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+    fetcher: FakeBastion,
+) {
+    let workspace = workspace.clone();
+    in_frame(cx, handle, |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_jumpserver_sync(std::sync::Arc::new(fetcher), window, cx)
+        });
+    });
+}
+
+/// Save a source's secret into the in-memory keychain, running the job the
+/// store would run.
+fn save_test_secret(store: &mut HostStore, server: shellrs::host::JumpServerServerId, value: &str) {
+    let secret = store.jumpserver_server(server).unwrap().secret();
+    HostData::save_secret(store, secret, Some(value.into()));
+    for job in HostData::take_secret_jobs(store) {
+        HostData::secret_done(store, job.run());
+    }
+}
+
+fn saved_source(
+    store: &mut HostStore,
+    name: &str,
+    auth: JumpServerAuth,
+    secret: Option<&str>,
+) -> shellrs::host::JumpServerServerId {
+    let server = HostData::insert_jumpserver_server(
+        store,
+        shellrs::host::JumpServerServerDraft {
+            name: name.into(),
+            base_url: "https://jms.example.com".into(),
+            auth,
+            ssh_port: 2222,
+        },
+    );
+    if let Some(secret) = secret {
+        save_test_secret(store, server, secret);
+    }
+    server
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routed_host(
+    store: &mut HostStore,
+    server: shellrs::host::JumpServerServerId,
+    name: &str,
+    address: &str,
+    port: u16,
+    user: &str,
+    asset: &str,
+    account: &str,
+    org: &str,
+) -> shellrs::host::HostId {
+    HostData::insert(
+        store,
+        shellrs::host::HostDraft::new(name, address, port, user, AuthKind::NoPassword, None)
+            .with_route(Route::JumpServer(
+                JumpServerRoute::new(server, asset, account).with_org(org),
+            )),
+    )
+}
+
+#[gpui_kit::test]
+async fn syncing_adds_updates_and_removes_hosts(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    let server = saved_source(
+        &mut store,
+        "jms.example.com",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        Some("the-password"),
+    );
+    // One host to update (its asset changed), one unchanged, and two whose
+    // asset or organization is gone.
+    routed_host(
+        &mut store, server, "my-web", "10.9.9.9", 2222, "olduser", "asset-1", "acc-root", "org-1",
+    );
+    let keep = routed_host(
+        &mut store,
+        server,
+        "web-deploy",
+        "10.0.1.1",
+        22,
+        "deploy",
+        "asset-1",
+        "acc-deploy",
+        "org-1",
+    );
+    HostData::set_host_os(&mut store, keep, Some(HostOs::CentOs));
+    routed_host(
+        &mut store,
+        server,
+        "gone-host",
+        "10.0.1.8",
+        22,
+        "root",
+        "asset-gone",
+        "acc-root",
+        "org-1",
+    );
+    routed_host(
+        &mut store,
+        server,
+        "old-org-host",
+        "10.0.1.7",
+        22,
+        "root",
+        "asset-1",
+        "acc-root",
+        "org-old",
+    );
+
+    let stored = FakeBastion::stored();
+    let mut details = stored.details.clone();
+    details.push((
+        "asset-3".into(),
+        Ok(AssetRow {
+            accounts: vec![account("acc-root", "root")],
+            ssh_port: Some(22),
+            nodes: vec!["node-2".into()],
+            ..asset("asset-3", "api-01", "10.0.2.1", "Ubuntu")
+        }),
+    ));
+    let fetcher = FakeBastion {
+        trees_by_org: vec![(
+            "org-2".into(),
+            Fetched {
+                nodes: vec![OrgNode {
+                    id: "node-2".into(),
+                    path: "测试/华南".into(),
+                }],
+                assets: vec![AssetRow {
+                    nodes: vec!["node-2".into()],
+                    ..asset("asset-3", "api-01", "10.0.2.1", "Ubuntu")
+                }],
+            },
+        )],
+        details,
+        ..stored
+    };
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_sync(cx, handle, &workspace, fetcher);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-sync-summary").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let summary = window.find("jms-sync-summary");
+        let summary = summary.label().unwrap_or_default();
+        assert!(summary.contains("新增 2"), "{summary}");
+        assert!(summary.contains("更新 1"), "{summary}");
+        assert!(summary.contains("移除 2"), "{summary}");
+    });
+    in_frame(cx, handle, |window, cx| window.click("jms-sync-commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let mut names: Vec<&str> = store
+            .hosts()
+            .iter()
+            .map(|host| host.name.as_ref())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["api-01", "db-01", "my-web", "web-deploy"]);
+        for host in store.hosts() {
+            let Route::JumpServer(jump) = &host.route else {
+                panic!("{:?}", host.route);
+            };
+            assert_eq!(jump.server, server);
+            match host.name.as_ref() {
+                "my-web" => {
+                    assert_eq!(host.address.as_ref(), "10.0.1.1");
+                    assert_eq!(host.port, 22);
+                    assert_eq!(host.user.as_ref(), "root");
+                    assert_eq!(jump.org.as_deref(), Some("org-1"));
+                    assert_eq!(host.group, None, "the group the user chose stays");
+                }
+                "web-deploy" => {
+                    assert_eq!(jump.org.as_deref(), Some("org-1"));
+                    assert_eq!(host.address.as_ref(), "10.0.1.1");
+                }
+                "db-01" => {
+                    assert_eq!(jump.org.as_deref(), Some("org-1"));
+                    assert_eq!(
+                        store.group_path(host.group.unwrap()),
+                        "默认组织 / 生产 / 华东"
+                    );
+                    assert_eq!(host.os, Some(HostOs::Ubuntu));
+                    assert_eq!(host.port, 2222);
+                }
+                "api-01" => {
+                    assert_eq!(jump.org.as_deref(), Some("org-2"));
+                    assert_eq!(store.group_path(host.group.unwrap()), "生产 / 测试 / 华南");
+                    assert_eq!(host.os, Some(HostOs::Ubuntu));
+                }
+                other => panic!("unexpected host {other}"),
+            }
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn syncing_lets_the_user_pick_one_of_several_sources(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    saved_source(
+        &mut store,
+        "jms-one",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        Some("the-password"),
+    );
+    saved_source(
+        &mut store,
+        "jms-two",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        Some("the-password"),
+    );
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_sync(cx, handle, &workspace, FakeBastion::stored());
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find(("jms-sync-source", 0usize)).is_some());
+        assert!(window.try_find(("jms-sync-source", 1usize)).is_some());
+        assert!(window.try_find("jms-sync-summary").is_none());
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click(("jms-sync-source", 0usize), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-sync-summary").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn syncing_without_a_saved_secret_says_so(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    saved_source(
+        &mut store,
+        "jms.example.com",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        None,
+    );
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_sync(cx, handle, &workspace, FakeBastion::stored());
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-sync-error").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window
+                .find("jms-sync-error")
+                .label()
+                .is_some_and(|error| error.contains("不可用")),
+            "the missing secret is named"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn syncing_leaves_hosts_of_an_unread_asset_alone(cx: &mut TestAppContext) {
+    let secrets = Arc::new(InMemorySecretStore::default());
+    let mut store = HostStore::empty().with_secrets(secrets);
+    let server = saved_source(
+        &mut store,
+        "jms.example.com",
+        JumpServerAuth::Password {
+            username: "admin".into(),
+        },
+        Some("the-password"),
+    );
+    routed_host(
+        &mut store, server, "web-01", "10.0.1.1", 22, "root", "asset-1", "acc-root", "org-1",
+    );
+    let stored = FakeBastion::stored();
+    // asset-1's detail never comes, so its host must stay as it is.
+    let mut fetcher = FakeBastion {
+        orgs: vec![OrgChoice {
+            id: "org-1".into(),
+            name: "默认组织".into(),
+        }],
+        // org-2 is not listed, so a host in it is not read either.
+        ..stored
+    };
+    fetcher.details.retain(|(id, _)| id != "asset-1");
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    open_sync(cx, handle, &workspace, fetcher);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("jms-sync-summary").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let summary = window.find("jms-sync-summary");
+        let summary = summary.label().unwrap_or_default();
+        assert!(summary.contains("新增 1"), "{summary}");
+        assert!(summary.contains("更新 0"), "{summary}");
+        assert!(summary.contains("移除 0"), "{summary}");
+        let unread = window.find("jms-sync-unread");
+        assert!(
+            unread.label().is_some_and(|note| note.contains("1 台主机")),
+            "the unread host is named"
+        );
+    });
+    in_frame(cx, handle, |window, cx| window.click("jms-sync-commit", cx));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let store = workspace.store().read(cx);
+        let names: Vec<&str> = store
+            .hosts()
+            .iter()
+            .map(|host| host.name.as_ref())
+            .collect();
+        assert!(names.contains(&"web-01"), "{names:?}");
+        assert!(names.contains(&"db-01"), "{names:?}");
+        assert_eq!(names.len(), 2);
+    });
 }
 
 /// A real bastion, given in `SHELLRS_TEST_JMS_URL` / `_USER` /

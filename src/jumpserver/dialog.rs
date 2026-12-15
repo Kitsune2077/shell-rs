@@ -2078,7 +2078,7 @@ fn resolve_credentials(snapshot: FormSnapshot) -> Result<Credentials, SharedStri
 
 /// A row's name: the asset's, with the account in brackets when the asset
 /// has several, so two rows of one asset do not look alike.
-fn row_name(asset: &AssetRow, account: &AccountRow, several: bool) -> String {
+pub(crate) fn row_name(asset: &AssetRow, account: &AccountRow, several: bool) -> String {
     match several && !account.username.is_empty() {
         true => t!(
             "jumpserver.preview.name_with_account",

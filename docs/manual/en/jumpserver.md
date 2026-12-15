@@ -51,6 +51,17 @@ When none of the chosen organizations holds an asset at all, the table says why 
 
 Choose **Import** and the hosts are made, with one JumpServer source for the bastion and its password or Access Key kept in the system keychain.
 
+## Sync
+
+The host list's ⋯ menu has **Sync from JumpServer…**. It signs in to the bastion with a saved source (its password or API Key is read from the keychain), reads the assets and accounts of **every organization** the account can see, and brings the hosts entered through that bastion in line with it:
+
+- **Added**: assets new on the bastion become hosts, one per asset with its first account (the account the import wizard picks by default), named and grouped like an import; when several organizations are read at once, the group path starts with the organization's name.
+- **Updated**: an existing host follows its asset's address, port, login user, account and system (the asset's platform); the name, group and notes you set stay as they are.
+- **Removed**: hosts whose asset was deleted, disabled or serves no SSH protocol, whose account is gone, or whose organization is no longer one the account sees are removed from ShellRS (open tabs stay open).
+- An asset that already has a host does not gain another host for a newly added account; use Import from JumpServer… to tick that account.
+
+The dialog reads first and lists how many hosts will be added, updated and removed, with each host's name; nothing changes until you press **Sync**. Hosts of an organization or asset that could not be read are left untouched, and the dialog says how many. Without a saved source it tells you to import from JumpServer first.
+
 ## Using the imported hosts
 
 - **Double-click** opens a terminal, as for any host, with tabs, recording, snippets, broadcast and the rest.
@@ -61,10 +72,10 @@ Choose **Import** and the hosts are made, with one JumpServer source for the bas
 
 ## Limitations
 
-- **One connection per terminal**: an imported host's terminal opens its shell and one channel for the system probe (koko runs a bare command beside the shell, so the host's mark becomes the system it really runs). The right sidebar does not offer the tools that need a channel of their own (tmux, Docker, Kubernetes, services, processes, network connections, the system monitor, GPU/NPU, history, files). SFTP and the external CLI are unaffected.
+- **One connection per terminal**: an imported host's terminal opens its shell; koko runs exec commands beside the shell, so the system probe and the right sidebar's tools that read by running commands (the system monitor, network connections and the like) work as usual. SFTP goes through its own SFTP tab (the bastion mints a separate sftp token) and the external CLI works as for any host.
 - **A token per connection**: each connection — reconnects, duplicated tabs, resumed transfers — mints a new token at the bastion, which must be reachable. The token's lifetime is the bastion's choice (usually minutes), and the session ends when it expires.
 - **Not synced**: hosts entered through a bastion do not travel between devices; import them on each computer.
 - **`exec --terminal` works**; a plain `exec` that the bastion's command filter holds back can be run there instead.
 - Any number of organizations can be imported in one run; they share the bastion's source, and their accounts are read organization by organization (a few at a time).
 - Accounts are read one asset at a time (one request each): with thousands of assets on a slow bastion, filling them in takes minutes. The table shows the count and the time taken, what has arrived can be imported already, and closing the dialog stops the read.
-- Assets deleted or re-permissioned on the bastion do not update the imported hosts by themselves: import again — imported rows are greyed, and new ones are added.
+- Assets deleted or re-permissioned on the bastion are not changed in the background; use Sync from JumpServer… to review and apply additions, updates and removals.

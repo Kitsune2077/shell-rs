@@ -10,12 +10,13 @@ use gpui_kit::*;
 use crate::analytics::Counter;
 use crate::app::{
     ImportElecterm, ImportJumpServer, ImportKnownHosts, ImportMobaXterm, ImportSecureCrt,
-    ImportSshConfig, ImportTabby, ImportXshell,
+    ImportSshConfig, ImportTabby, ImportXshell, SyncJumpServer,
 };
 use crate::host::{ImportOutcome, ImportSource, open_import_dialog};
 use crate::i18n::{t, tn};
 use crate::jumpserver::{
-    ApiFetch, ImportOutcome as JumpServerOutcome, open_jumpserver_import_dialog,
+    ApiFetch, ImportOutcome as JumpServerOutcome, SyncOutcome as JumpServerSyncOutcome,
+    open_jumpserver_import_dialog, open_jumpserver_sync_dialog,
 };
 
 use super::workspace_view::Workspace;
@@ -132,6 +133,72 @@ impl Workspace {
         window.push_notification(
             Notification::success(tn!("jumpserver.import.done", outcome.hosts))
                 .title(t!("jumpserver.title")),
+            cx,
+        );
+    }
+
+    /// 从 JumpServer 同步…: reads a saved source again and brings its hosts
+    /// in line with the bastion; tests open it with a fetcher of their own.
+    pub(super) fn on_sync_jumpserver(
+        &mut self,
+        _: &SyncJumpServer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_jumpserver_sync(std::sync::Arc::new(ApiFetch), window, cx);
+    }
+
+    /// Open the sync dialog with `fetcher` reading the bastion.
+    pub fn open_jumpserver_sync(
+        &mut self,
+        fetcher: std::sync::Arc<dyn crate::jumpserver::JumpServerFetch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.entity().downgrade();
+        let on_synced = Rc::new(
+            move |outcome: JumpServerSyncOutcome, window: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.jumpserver_synced(outcome, window, cx)
+                    })
+                    .ok();
+            },
+        );
+        let return_focus = self.host_panel.read(cx).focus_handle(cx);
+        open_jumpserver_sync_dialog(
+            self.store.clone(),
+            fetcher,
+            on_synced,
+            return_focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Count a JumpServer sync and say what it changed. A write that failed
+    /// has said so already; success is not claimed on top of it.
+    fn jumpserver_synced(
+        &mut self,
+        outcome: JumpServerSyncOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome.added + outcome.updated + outcome.removed == 0 {
+            return;
+        }
+        self.count(Counter::SyncJumpServer);
+        if outcome.failed {
+            return;
+        }
+        window.push_notification(
+            Notification::success(t!(
+                "jumpserver.sync.done",
+                added = outcome.added.to_string(),
+                updated = outcome.updated.to_string(),
+                removed = outcome.removed.to_string()
+            ))
+            .title(t!("jumpserver.sync.title")),
             cx,
         );
     }

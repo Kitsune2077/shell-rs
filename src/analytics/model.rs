@@ -135,6 +135,8 @@ pub enum Counter {
     ImportSecureCrt,
     /// Hosts imported from a JumpServer bastion host, once per import.
     ImportJumpServer,
+    /// A JumpServer sync that changed hosts, once per sync.
+    SyncJumpServer,
     ImportElecterm,
     /// Hosts exported as an SSH config, once per export.
     ExportSshConfig,
@@ -144,7 +146,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    pub const ALL: [Counter; 75] = [
+    pub const ALL: [Counter; 76] = [
         Self::Ssh,
         Self::SshJump,
         Self::SshProxy,
@@ -217,6 +219,7 @@ impl Counter {
         Self::ImportMobaXterm,
         Self::ImportSecureCrt,
         Self::ImportJumpServer,
+        Self::SyncJumpServer,
         Self::ImportElecterm,
         Self::ExportSshConfig,
         Self::ProjectTerminal,
@@ -296,6 +299,7 @@ impl Counter {
             Self::ImportMobaXterm => "import_mobaxterm",
             Self::ImportSecureCrt => "import_securecrt",
             Self::ImportJumpServer => "import_jumpserver",
+            Self::SyncJumpServer => "sync_jumpserver",
             Self::ImportElecterm => "import_electerm",
             Self::ExportSshConfig => "export_ssh_config",
             Self::ProjectTerminal => "project_terminal",

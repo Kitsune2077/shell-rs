@@ -232,6 +232,63 @@ jumpserver.import.done.other:
   en: Imported %{count} hosts from JumpServer
   ja: JumpServer から %{count} 台のホストをインポートしました
 
+jumpserver.sync.title:
+  zh-CN: 从 JumpServer 同步
+  en: Sync from JumpServer
+  ja: JumpServer と同期
+jumpserver.sync.choose:
+  zh-CN: 选择要同步的 JumpServer：
+  en: "Choose the JumpServer to sync:"
+  ja: 同期する JumpServer を選んでください：
+jumpserver.sync.no_sources:
+  zh-CN: 还没有保存的 JumpServer 源，请先从 JumpServer 导入。
+  en: No saved JumpServer source yet; import from JumpServer first.
+  ja: 保存済みの JumpServer ソースがありません。先に JumpServer からインポートしてください。
+jumpserver.sync.reading:
+  zh-CN: 正在读取 %{name} 的组织和资产…
+  en: "Reading the organizations and assets of %{name}…"
+  ja: "%{name} の組織と資産を読み込み中…"
+jumpserver.sync.reading_hint:
+  zh-CN: 会读取这个账号能看到的全部组织；读取完成后先列出变更，确认后才会改动。
+  en: "Every organization the account can see is read; the changes are listed for you to confirm before anything is changed."
+  ja: このアカウントが見られるすべての組織を読み込みます。読み込み後に変更内容を表示し、確認してから適用します。
+jumpserver.sync.source:
+  zh-CN: "堡垒机：%{name}"
+  en: "Bastion host: %{name}"
+  ja: "堡垒机：%{name}"
+jumpserver.sync.summary:
+  zh-CN: 将新增 %{added} 台、更新 %{updated} 台、移除 %{removed} 台主机。
+  en: "%{added} hosts will be added, %{updated} updated and %{removed} removed."
+  ja: "%{added} 台を追加、%{updated} 台を更新、%{removed} 台を削除します。"
+jumpserver.sync.up_to_date:
+  zh-CN: 与堡垒机一致，没有需要变更的主机。
+  en: Everything matches the bastion; nothing to change.
+  ja: 堡垒机と一致しており、変更するホストはありません。
+jumpserver.sync.unread:
+  zh-CN: 另有 %{count} 台主机所在的组织或资产未能读取，保持不变。
+  en: "Another %{count} hosts were left as they are: their organization or asset could not be read."
+  ja: ほかに %{count} 台のホストは組織または資産を読み込めなかったため、そのままにしています。
+jumpserver.sync.commit:
+  zh-CN: 同步
+  en: Sync
+  ja: 同期
+jumpserver.sync.retry:
+  zh-CN: 重试
+  en: Retry
+  ja: 再試行
+jumpserver.sync.done:
+  zh-CN: "已从 JumpServer 同步：新增 %{added} 台、更新 %{updated} 台、移除 %{removed} 台主机。"
+  en: "Synced from JumpServer: %{added} hosts added, %{updated} updated, %{removed} removed."
+  ja: "JumpServer と同期しました：%{added} 台を追加、%{updated} 台を更新、%{removed} 台を削除。"
+jumpserver.sync.no_secret:
+  zh-CN: 这台堡垒机保存的密码或 API Key 不可用，请重新从 JumpServer 导入并保存。
+  en: "The password or API key saved for this bastion is not available; import from JumpServer again and save it."
+  ja: この堡垒机に保存されたパスワードまたは API キーが使えません。JumpServer からもう一度インポートして保存してください。
+jumpserver.sync.source_missing:
+  zh-CN: 这个 JumpServer 源已不存在。
+  en: This JumpServer source no longer exists.
+  ja: この JumpServer ソースはもう存在しません。
+
 jumpserver.fetch.bad_address:
   zh-CN: "请输入堡垒机的地址：https://jms.example.com 这样的形式"
   en: "Enter the bastion host's address as a URL, such as https://jms.example.com"
