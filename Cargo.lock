@@ -8422,6 +8422,7 @@ dependencies = [
  "shellrs-assistant",
  "shellrs-hosts",
  "shellrs-jumpserver",
+ "shellrs-monitor",
  "shellrs-ssh",
  "shellrs-sync",
  "subtle",
@@ -8518,12 +8519,20 @@ dependencies = [
  "serde_json",
  "shellrs-assistant",
  "shellrs-hosts",
+ "shellrs-monitor",
  "shellrs-ssh",
  "shellrs-sync",
  "tempfile",
  "tokio",
  "uniffi",
  "zeroize",
+]
+
+[[package]]
+name = "shellrs-monitor"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

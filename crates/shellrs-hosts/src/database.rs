@@ -52,8 +52,8 @@ fn from_sql(id: i64) -> u64 {
 /// the old algorithms too, 32 login rules and what Backspace sends, 33
 /// 网络设备 / 受限 Shell, 34 行延迟 and 字符延迟, 35 历史命令's file, 36 a
 /// host's 编码格式, 37 the JumpServer sources and the hosts entered
-/// through one.
-const SCHEMA_VERSION: i64 = 37;
+/// through one, 38 whether 状态 shows the host.
+const SCHEMA_VERSION: i64 = 38;
 
 /// The whole schema, as a new database gets it.
 ///
@@ -122,6 +122,11 @@ const SCHEMA_VERSION: i64 = 37;
 ///     form, and synced, unlike `sidebar_tool`.
 ///   - `charset` is what the host's terminal reads and types in (编码格式):
 ///     the encoding's WHATWG label, `utf-8` for most.
+///   - `status_shown` is set for a host the 状态 tab shows (在状态页中显示),
+///     written by the tab and the host's menu, not by the host form, and
+///     not synced: each computer watches its own choice of hosts. Only an
+///     SSH host is shown; one the form turned into a Telnet host keeps it,
+///     unused.
 /// - **login_rules** are what a Telnet host types once logged in, in
 ///   `position` order (issue #188): once the output shows `expect`, `send`
 ///   and Enter. A `hidden` rule's is in the keychain, never here, so its
@@ -272,6 +277,7 @@ CREATE TABLE hosts (
     jumpserver_server_id INTEGER REFERENCES jumpserver_servers(id),
     jumpserver_asset_id  TEXT CHECK (jumpserver_asset_id <> ''),
     jumpserver_account_id TEXT CHECK (jumpserver_account_id <> ''),
+    status_shown      INTEGER NOT NULL DEFAULT 0 CHECK (status_shown IN (0, 1)),
     CHECK ((auth = 'credential') = (credential_id IS NOT NULL)),
     CHECK ((auth = 'credential') = (username IS NULL)),
     CHECK ((route = 'proxy') = (proxy_kind IS NOT NULL)),
@@ -426,7 +432,7 @@ enum Step {
 ///
 /// A step is history: it says what that version's change was, and stays as
 /// written when `SCHEMA` changes again.
-const STEPS: [(i64, Step); 24] = [
+const STEPS: [(i64, Step); 25] = [
     (
     13,
     // The command snippets.
@@ -748,6 +754,17 @@ COMMIT;",
     // be changed with ALTER, so `hosts` is made again as `add_telnet`
     // makes it.
     (36, Step::Code(add_jumpserver)),
+    (
+        37,
+        // 状态 (issue #220): no host is on it yet. In this fork the
+        // JumpServer source took version 37, so it follows as version 38.
+        Step::Sql(
+            "BEGIN;
+ALTER TABLE hosts ADD COLUMN status_shown      INTEGER NOT NULL DEFAULT 0 CHECK (status_shown IN (0, 1));
+PRAGMA user_version = 38;
+COMMIT;",
+        ),
+    ),
 ];
 
 /// Version 37, the JumpServer bastion hosts: the `jumpserver_servers`
@@ -1347,7 +1364,7 @@ impl HostDatabase {
                  one_time_code, one_time_code_prompt, login_commands, proxy_command, \
                  sync_browsing, legacy_algorithms, backspace, shell_only, line_delay_ms, \
                  character_delay_ms, history_file, charset, jumpserver_server_id, \
-                 jumpserver_asset_id, jumpserver_account_id \
+                 jumpserver_asset_id, jumpserver_account_id, status_shown \
                  FROM hosts ORDER BY id",
             )?
             .query_map([], |row| {
@@ -1455,6 +1472,7 @@ impl HostDatabase {
                     .filter(|file| shellrs_sync::is_history_file(file))
                     .map(Into::into);
                 host.charset = Charset::from_stored(&row.get::<_, String>(40)?).unwrap_or_default();
+                host.status_shown = row.get(44)?;
                 match protocol.as_str() {
                     "serial" => host.protocol = Protocol::Serial(serial.settings()),
                     "telnet" => host.protocol = Protocol::Telnet(telnet),
@@ -2111,10 +2129,10 @@ impl HostDatabase {
              credential_username, one_time_code, one_time_code_prompt, login_commands, \
              proxy_command, sync_browsing, legacy_algorithms, backspace, shell_only, \
              line_delay_ms, character_delay_ms, history_file, charset, \
-             jumpserver_server_id, jumpserver_asset_id, jumpserver_account_id) \
+             jumpserver_server_id, jumpserver_asset_id, jumpserver_account_id, status_shown) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
              ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, \
-             ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)",
+             ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45)",
             params![
                 to_sql(host.id.0),
                 host.public_id.as_str(),
@@ -2160,6 +2178,7 @@ impl HostDatabase {
                 row.jumpserver_server,
                 row.jumpserver_asset,
                 row.jumpserver_account,
+                host.status_shown,
             ],
         )?;
             write_jumps(connection, host)?;
@@ -2169,11 +2188,12 @@ impl HostDatabase {
 
     /// Rewrite the fields the host form edits, jump hosts included, and
     /// `history_file`, which a sync brings with the rest and the form
-    /// keeps. `last_connected_at`, `os`, `sidebar_tool`, `directory_follow`
-    /// and `sync_browsing` are left alone: they are written by
-    /// `touch_connected`, `set_host_os`, `set_host_sidebar_tool`,
-    /// `set_host_directory_follow` and `set_host_sync_browsing`, and none is
-    /// part of the host form or synced.
+    /// keeps. `last_connected_at`, `os`, `sidebar_tool`, `directory_follow`,
+    /// `sync_browsing` and `status_shown` are left alone: they are written
+    /// by `touch_connected`, `set_host_os`, `set_host_sidebar_tool`,
+    /// `set_host_directory_follow`, `set_host_sync_browsing` and
+    /// `set_hosts_status_shown`, and none is part of the host form or
+    /// synced.
     /// `public_id` never changes.
     pub fn update_host(&self, host: &Host) -> rusqlite::Result<()> {
         self.atomically(|connection| {
@@ -2759,6 +2779,18 @@ impl HostDatabase {
             params![to_sql(id.0), on],
         )?;
         Ok(())
+    }
+
+    /// Put `hosts` on 状态 or take them off it, all or none.
+    pub fn set_hosts_status_shown(&self, hosts: &[HostId], shown: bool) -> rusqlite::Result<()> {
+        self.atomically(|connection| {
+            let mut update =
+                connection.prepare("UPDATE hosts SET status_shown = ?2 WHERE id = ?1")?;
+            for id in hosts {
+                update.execute(params![to_sql(id.0), shown])?;
+            }
+            Ok(())
+        })
     }
 
     /// Record when each of `hosts` was last edited.
@@ -4143,14 +4175,19 @@ INSERT INTO hosts (id, name, address, port, auth, credential_id, edited_ms) \
         assert_eq!(db.load().unwrap().hosts[3].totp, None);
     }
 
-    /// The schema of version 35, as files of that version have it: today's
-    /// without 编码格式, and without what version 37 added (every older
-    /// schema below builds on this one).
-    fn schema_35() -> String {
-        let column = "    charset           TEXT NOT NULL DEFAULT 'utf-8'\n        \
-                      CHECK (charset IN ('utf-8', 'gbk', 'big5', 'shift_jis', 'euc-jp')),\n";
+    /// The schema of version 37, as this fork's files of that version have
+    /// it: today's without 状态's hosts.
+    fn schema_37() -> String {
+        let column = "    status_shown      INTEGER NOT NULL DEFAULT 0 \
+                      CHECK (status_shown IN (0, 1)),\n";
         assert!(SCHEMA.contains(column));
-        without_jumpserver(SCHEMA.replace(column, ""))
+        SCHEMA.replace(column, "")
+    }
+
+    /// The schema of version 36, as files of that version have it: 37's
+    /// without the JumpServer sources and the hosts entered through one.
+    fn schema_36() -> String {
+        without_jumpserver(schema_37())
     }
 
     /// Version 37's additions taken away: the sources' table and, on
@@ -4196,6 +4233,137 @@ INSERT INTO hosts (id, name, address, port, auth, credential_id, edited_ms) \
         let no_comma = "CHECK ((route = 'proxy-command') = (proxy_command IS NOT NULL))\n) STRICT;";
         assert!(schema.contains(comma));
         schema.replace(comma, no_comma)
+    }
+
+    #[test]
+    fn a_version_36_file_gets_the_bastion_tables_and_the_status_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN;\n{}\nPRAGMA user_version = 36;\nCOMMIT;",
+                schema_36()
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO hosts (id, name, address, port, auth, username, charset, \
+                 sync_browsing, edited_ms) VALUES (1, 'web', '10.0.0.1', 22, 'password', 'root', \
+                 'gbk', 1, 5)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = HostDatabase::open(&path).unwrap();
+        assert!(dir.path().join("shellrs.db.v36.bak").exists());
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(schema_of(&db.connection), schema_of(&fresh.connection));
+        // Not on 状态 until the user puts it there; nothing else touched.
+        let web = &db.load().unwrap().hosts[0];
+        assert_eq!(
+            (
+                web.status_shown,
+                web.charset,
+                web.sync_browsing,
+                web.edited_ms
+            ),
+            (false, Charset::Gbk, true, 5)
+        );
+    }
+
+    #[test]
+    fn hosts_go_on_status_and_off_it_apart_from_the_form() {
+        let db = HostDatabase::in_memory().unwrap();
+        for id in 1..=3 {
+            db.insert_host(&host(id, &format!("web-{id}"), None))
+                .unwrap();
+        }
+        let shown = |db: &HostDatabase| -> Vec<bool> {
+            db.load()
+                .unwrap()
+                .hosts
+                .iter()
+                .map(|host| host.status_shown)
+                .collect()
+        };
+        assert_eq!(shown(&db), [false, false, false]);
+        db.set_hosts_status_shown(&[HostId(1), HostId(3)], true)
+            .unwrap();
+        assert_eq!(shown(&db), [true, false, true]);
+        // The form rewrites what it edits, and leaves this be.
+        let mut web = db.load().unwrap().hosts.remove(0);
+        web.name = "web-renamed".into();
+        web.status_shown = false;
+        db.update_host(&web).unwrap();
+        assert_eq!(shown(&db), [true, false, true]);
+        db.set_hosts_status_shown(&[HostId(3)], false).unwrap();
+        assert_eq!(shown(&db), [true, false, false]);
+        // A host saved with it, as an import or a copy may be, has it.
+        let mut db_host = host(4, "db", None);
+        db_host.status_shown = true;
+        db.insert_host(&db_host).unwrap();
+        assert_eq!(shown(&db), [true, false, false, true]);
+        assert!(
+            db.connection
+                .execute("UPDATE hosts SET status_shown = 2 WHERE id = 1", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_version_37_file_gets_the_status_column_and_keeps_its_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN;\n{}\nPRAGMA user_version = 37;\nCOMMIT;",
+                schema_37()
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO jumpserver_servers (id, keychain_id, name, base_url, auth_kind, \
+                 username) VALUES (1, 'Jwg5rHvXCxw89paM', 'jms · 生产', \
+                 'https://jms.example.com', 'password', 'ops')",
+                [],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO hosts (id, name, address, port, auth, username, route, \
+                 jumpserver_server_id, jumpserver_asset_id, jumpserver_account_id) \
+                 VALUES (1, 'web', '10.0.0.9', 22, 'no-password', 'root', 'jumpserver', \
+                 1, 'asset-1', 'acc-1')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = HostDatabase::open(&path).unwrap();
+        assert!(dir.path().join("shellrs.db.v37.bak").exists());
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(schema_of(&db.connection), schema_of(&fresh.connection));
+        let data = db.load().unwrap();
+        assert_eq!(data.jumpserver_servers.len(), 1);
+        assert_eq!(data.jumpserver_servers[0].id, JumpServerServerId(1));
+        let web = &data.hosts[0];
+        assert!(!web.status_shown);
+        assert!(matches!(
+            &web.route,
+            Route::JumpServer(jump)
+                if jump.server == JumpServerServerId(1)
+                    && jump.asset.as_ref() == "asset-1"
+                    && jump.account.as_ref() == "acc-1"
+        ));
+    }
+
+    /// The schema of version 35: 36's without 编码格式.
+    fn schema_35() -> String {
+        let column = "    charset           TEXT NOT NULL DEFAULT 'utf-8'\n        \
+                      CHECK (charset IN ('utf-8', 'gbk', 'big5', 'shift_jis', 'euc-jp')),\n";
+        let schema = schema_36();
+        assert!(schema.contains(column));
+        schema.replace(column, "")
     }
 
     #[test]

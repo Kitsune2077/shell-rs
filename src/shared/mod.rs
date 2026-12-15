@@ -26,10 +26,10 @@ pub use dialog::{
     DeleteHandler, commit_footer, confirm_danger, confirm_danger_with_cancel, confirm_delete,
     dismiss_form_error, form_error_notification, parse_port,
 };
-pub use format::{format_bytes, format_duration, format_percent};
+pub use format::{format_bytes, format_duration, format_percent, format_rate};
 pub use host_mark::HostMark;
 pub use latency_label::LatencyLabel;
-pub use metrics::{Load, amount, card, gauge, load_color, meter, numeric};
+pub use metrics::{amount, card, gauge, load_color, meter, numeric};
 pub use rename_tab_dialog::{RenamableTab, open_rename_tab_dialog};
 pub use row_tooltip::{RowTooltip, RowTooltipTrigger, RowTooltips};
 pub use segmented_control::{Segment, SegmentedControl};

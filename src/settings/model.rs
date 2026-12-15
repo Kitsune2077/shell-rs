@@ -105,6 +105,46 @@ pub struct AppSettings {
     /// AI 助手: this device's own choices; the model services sync, these
     /// do not.
     pub assistant: AssistantSettings,
+    /// 状态: whether its tab was open, and how its cards were turned.
+    pub status: StatusPageSettings,
+}
+
+/// 状态's own: the hosts it shows are kept with them, in the host store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusPageSettings {
+    /// The tab was open when the app quit: the next launch opens it again.
+    pub open: bool,
+    /// What the cards' rings show, turned by clicking one, for every card.
+    pub rings: StatusRings,
+    /// Whose cards show: every host's, or one top-level group's.
+    pub group: StatusGroupFilter,
+}
+
+/// The tabs over 状态's cards: all of them, the hosts of one top-level group
+/// (its subgroups' too), or those in no group. A group gone, or with no host
+/// left on the page, shows all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusGroupFilter {
+    #[default]
+    All,
+    Ungrouped,
+    /// By the group's sync id, which no edit changes.
+    Group(String),
+}
+
+/// Which side of each ring a card shows: the usual one, or what turning it
+/// gives. The same on every card, as on the phones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusRings {
+    /// The load average in place of the CPU.
+    pub load: bool,
+    /// The swap space in place of the memory.
+    pub swap: bool,
+    /// How busy the busiest disk is in place of the main disk's space.
+    pub disk_busy: bool,
 }
 
 /// AI 助手's settings.

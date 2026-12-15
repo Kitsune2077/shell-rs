@@ -24,7 +24,8 @@ use crate::{
     network::ProxyMode,
     processes::ProcessSort,
     services::ServiceCommand,
-    settings::{AssistantApproval, AssistantRunIn},
+    settings::{AssistantApproval, AssistantRunIn, StatusGroupFilter},
+    status::{ContainerOrder, ProcessOrder, StatusRing},
     terminal::{LocalTerminalId, RemoteTerminalId},
 };
 
@@ -262,6 +263,20 @@ gpui_kit::actions!(
         PreviousTab,
         /// Open the settings tab, or bring it forward if it is already open.
         OpenSettings,
+        /// Open 状态, or bring it forward if it is already open: a card for
+        /// each host chosen to be watched (issue #220).
+        OpenStatus,
+        /// Close 状态; its connections end.
+        CloseStatus,
+        /// 状态: open 选择主机, where the hosts it shows are picked.
+        ChooseStatusHosts,
+        /// 状态: back from a host's details to the cards.
+        CloseStatusDetails,
+        /// 状态: from a host's details to the previous host's, as the cards
+        /// are ordered under the tab chosen.
+        ShowPreviousStatusHost,
+        /// 状态: from a host's details to the next host's.
+        ShowNextStatusHost,
         /// Set the application password.
         EnableAppLock,
         /// Change the application password after verifying the current one.
@@ -429,6 +444,37 @@ id_actions! {
     CopyHostIds(Vec<HostId>);
     /// Ask once, then delete several hosts.
     DeleteHosts(Vec<HostId>);
+    /// 在状态页显示: put hosts on 状态, and open it.
+    ShowHostsOnStatus(Vec<HostId>);
+    /// 不在状态页显示: take hosts off 状态.
+    RemoveHostsFromStatus(Vec<HostId>);
+
+    /// 状态: show a host's details in place of the cards.
+    ShowStatusDetails(HostId);
+    /// 状态: show a host's details at its GPUs or NPUs.
+    ShowStatusGpu(HostId);
+    /// 状态: show a host's details at its Docker containers.
+    ShowStatusContainers(HostId);
+    /// 状态: open the question logging in to a host asks, a host key to
+    /// trust or a password, which its card only tells of.
+    AnswerStatusPrompt(HostId);
+    /// 状态: connect to a host again, after it failed or a question was
+    /// put away.
+    ReconnectStatusHost(HostId);
+    /// 状态's 打开终端: a terminal of the host, logging in with what its
+    /// card's connection was typed.
+    OpenTerminalFromStatus(HostId);
+    /// 状态's 打开 SFTP, logging in as 打开终端 does.
+    OpenSftpFromStatus(HostId);
+    /// 状态: turn a ring of every card to its other side, CPU to load,
+    /// memory to swap, disk space to how busy the disks are, or back.
+    FlipStatusRing(StatusRing);
+    /// 状态: sort a host's processes by their CPU or their memory.
+    SortStatusProcesses(ProcessOrder);
+    /// 状态: sort a host's containers by their CPU or their memory.
+    SortStatusContainers(ContainerOrder);
+    /// 状态: show every host's cards, or one top-level group's.
+    FilterStatusHosts(StatusGroupFilter);
 
     /// Open a terminal connection for every host in this group's subtree.
     ConnectGroup(GroupId);
@@ -728,6 +774,8 @@ pub enum CenterTab {
     /// There is at most one settings tab.
     Settings,
     Editor(EditorId),
+    /// 状态; there is at most one.
+    Status,
 }
 
 /// Select one connected terminal for interactive input broadcast.

@@ -22,7 +22,7 @@ mod window_hiding;
 
 pub use actions::*;
 pub use app_icon::show_logo_when_unbundled;
-pub use assets::{AppAssets, CatalogIcon, DOCKER_ICON};
+pub use assets::{AppAssets, CatalogIcon, DOCKER_ICON, STATUS_ICON};
 pub use computer::computer_name;
 pub use keystrokes::{parse_keys, unparse_keys};
 #[cfg(target_os = "macos")]
@@ -77,6 +77,8 @@ pub const LOCAL_FILE_LIST_CONTEXT: &str = "LocalFileList";
 pub const REMOTE_FILE_LIST_CONTEXT: &str = "RemoteFileList";
 /// The 查找文件 window of an SFTP tab.
 pub const FIND_FILES_CONTEXT: &str = "FindFiles";
+/// 状态, where Escape goes back from a host's details to the cards.
+pub const STATUS_PANEL_CONTEXT: &str = "StatusPanel";
 
 /// What Linux desktops match ShellRS's windows to its launcher by, for its
 /// icon in the dock: Wayland's app_id and X11's `WM_CLASS`, as
