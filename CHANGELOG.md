@@ -13,7 +13,7 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 - New commands in file lists: “Copy name”; “Open in new terminal” in SFTP tabs, like WinSCP’s “Open in PuTTY”, which opens a terminal in that folder; and in Files in the right sidebar, “Open in terminal” and “Insert path”, which hand a folder or paths to the terminal beside it. ([#198](https://github.com/since2006/shell-rs/issues/198))
 - On the remote side, “New › Symbolic link…”, “Go to link target” and “Move to…”; “Properties” can change the owner and group, of the files and subfolders inside too. ([#198](https://github.com/since2006/shell-rs/issues/198))
 - Remote files in Files in the right sidebar can be opened with the default app or the external editor too, as in SFTP tabs, and each save is uploaded. Settings › SFTP › Opening files › Temporary folder chooses where the copies go. ([#218](https://github.com/since2006/shell-rs/issues/218))
-- JumpServer: “Sync from JumpServer…” in the host list’s “…” menu reads every organization the account can see, lists the hosts to add, update and remove, and applies them after confirmation; a bastion host now keeps one saved source rather than one per organization, its login method and username stay editable, and a saved password or API key is reused when reading it again.
+- JumpServer: the import dialog now has “Import hosts” and “Sync hosts” tabs (the sync tab is disabled until a bastion has been imported once); syncing reads every organization the account can see, lists the hosts to add, update and remove, and applies them after confirmation. A bastion host now keeps one saved source rather than one per organization, its login method and username stay editable, and a saved password or API key is reused when reading it again.
 - JumpServer SFTP and the external CLI now account for the bastion’s SFTP root (the asset platform’s SFTP home, `/tmp` by default): `upload`, `download` and `sync` take the asset’s real paths and translate them under that root, and a path outside it is refused with a clear message.
 
 ### Improved
@@ -30,6 +30,7 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 - On Linux with X11, typing Chinese with fcitx 4 (the input method framework of Kylin V10, UOS and similar systems) no longer crashes ShellRS. ([#207](https://github.com/since2006/shell-rs/issues/207))
 - Monitor in the right sidebar no longer lists files mounted under `/etc` (such as `/etc/hosts` on a host that is a container) as disks.
 - Hosts entered through JumpServer whose first connection probed a specific Linux distribution keep that mark in Sync instead of being offered as updates (and losing it) when the asset’s platform only says Linux.
+- New hosts added by Sync use the asset's name without the account suffix and are placed in the web asset tree's order (by name, case-insensitively, with numbers compared by value).
 
 ## [0.1.24-beta.2]
 
