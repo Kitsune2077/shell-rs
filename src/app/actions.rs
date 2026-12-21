@@ -24,7 +24,7 @@ use crate::{
     network::ProxyMode,
     processes::ProcessSort,
     services::ServiceCommand,
-    settings::{AssistantApproval, AssistantRunIn, StatusGroupFilter},
+    settings::{AssistantApproval, AssistantRunIn, StatusGroupFilter, StatusView},
     status::{ContainerOrder, ProcessOrder, StatusRing},
     terminal::{LocalTerminalId, RemoteTerminalId},
 };
@@ -475,6 +475,9 @@ id_actions! {
     SortStatusContainers(ContainerOrder);
     /// 状态: show every host's cards, or one top-level group's.
     FilterStatusHosts(StatusGroupFilter);
+    /// 状态: lay the hosts out as cards in one grid, as cards under their
+    /// groups, or as a table.
+    SetStatusView(StatusView);
 
     /// Open a terminal connection for every host in this group's subtree.
     ConnectGroup(GroupId);
@@ -517,6 +520,9 @@ id_actions! {
     CloseLocalTerminal(LocalTerminalId);
     /// Restart a local terminal with a fresh emulator and PTY.
     RestartLocalTerminal(LocalTerminalId);
+    /// Rename a local terminal tab: a terminal of 项目 by its name there,
+    /// a plain one by a title of its own for as long as the tab is open.
+    RenameLocalTerminal(LocalTerminalId);
 
     /// Close one SFTP tab.
     CloseExplorer(ExplorerId);
@@ -620,6 +626,9 @@ id_actions! {
     /// Fold a category of 命令片段 away, or unfold it.
     ToggleSnippetCategory(SnippetCategoryId);
 
+    /// Open a new local terminal that runs this shell, written as the
+    /// settings hold one, whatever the settings name.
+    NewLocalTerminalWith(String);
     /// Keep a new local terminal in 项目, in a group or at the top, and
     /// open it.
     NewSavedTerminal(Option<TerminalGroupId>);

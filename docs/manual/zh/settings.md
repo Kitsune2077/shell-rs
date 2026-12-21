@@ -95,9 +95,11 @@ ShellRS 将图片复制到数据目录的 `backgrounds/`。移动或删除原图
 | 系统 | 留空时 | 下拉列表 |
 | --- | --- | --- |
 | macOS、Linux | 使用当前用户的登录 shell | 列出已安装的 zsh、bash、sh、fish、nu、pwsh，包括通过 Homebrew 安装的版本 |
-| Windows | 依次查找 PowerShell 7、Windows PowerShell 和 cmd.exe | 列出已安装的 PowerShell 7、Windows PowerShell 和 cmd.exe |
+| Windows | 依次查找 PowerShell 7、Windows PowerShell 和 cmd.exe | 列出已安装的 PowerShell 7、Windows PowerShell、cmd.exe、Git Bash 和每个 WSL 系统 |
 
 使用 csh、ksh、dash 等未列出的程序时，点击「选择文件…」。只填写 shell 且不带参数（如 `/bin/bash`、`zsh`）时，按登录 shell 启动，读取 `~/.zprofile` 等登录配置。指定参数或其他程序时，按填写的命令启动。
+
+偶尔使用其他 shell 时不必修改设置。点击标题栏终端图标旁的箭头，从菜单中选择即可。菜单列出的 shell 与上表相同，每次打开时重新检测。这样打开的终端在重新启动时仍使用所选的 shell，终端图标、⌘T 和「项目」仍使用这里设置的 shell。WSL 从该系统的主目录开始。
 
 **关闭「保留终端内容」会删除全部已保留的内容。** 该选项默认开启，详见[项目](right-sidebar.md#项目)。
 
@@ -127,7 +129,7 @@ ShellRS 将图片复制到数据目录的 `backgrounds/`。移动或删除原图
 | 左右分栏顺序 | 本地在左，远程在右 | 可改为「远程在左，本地在右」。已打开的标签立即交换两栏及各自的工具栏、路径栏和状态栏，保留各自宽度。传输队列和右侧栏「文件」不受影响 |
 | 图标风格 | 彩色 | 也可选择单色灰色线条。下方可预览效果，所有 SFTP 标签的文件列表和上传、下载确认框立即更新 |
 
-彩色图标区分 shell 脚本、配置文件、压缩包、图片等文件类型，也区分 `.config`、`logs`、`node_modules` 等常见文件夹名，名称匹配忽略大小写。普通文件夹为黄色，链接图标的左下角有箭头。图标来自 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT 许可），浅色外观使用部分图标的浅色版本。
+彩色图标里，所有文件夹都用同一个黄色图标；文件分为脚本和程序、代码、配置、Docker 文件、压缩包和磁盘映像、图片、音视频、文档、密钥和证书、数据库，以及其他文件（日志、纯文本等），每类一种图标。文件类型按文件名和扩展名判断，忽略大小写。链接图标的左下角有箭头。图标来自 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT 许可）。
 
 ## 关键字高亮
 

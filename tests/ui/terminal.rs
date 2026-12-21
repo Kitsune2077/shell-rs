@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use crate::support::*;
 use gpui_kit::test::ClickOptions;
 use shellrs::app::{
-    CenterTab, CopyTerminal, DuplicateTerminal, PasteTerminal, RecordTerminal,
+    CenterTab, CopyTerminal, DuplicateTerminal, PasteTerminal, RecordTerminal, RenameLocalTerminal,
     RestartLocalTerminal, SelectAllTerminal, Shortcut, ShowConnectionLog, StopRecordingTerminal,
 };
-use shellrs::terminal::ClickAction;
+use shellrs::terminal::{ClickAction, InstalledShell};
 
 fn open_workspace_with_factory(
     cx: &mut TestAppContext,
@@ -596,6 +596,82 @@ async fn local_terminals_run_the_shell_the_settings_name(cx: &mut TestAppContext
     assert_eq!(local.shells().last(), Some(&LocalShell::default()));
 }
 
+/// The menu beside 新建本地终端 (issues #82, #203, #232).
+#[gpui_kit::test]
+async fn a_local_terminal_opens_with_a_shell_installed_here(cx: &mut TestAppContext) {
+    let local = fake_local_terminals();
+    let ubuntu = InstalledShell::new("Ubuntu (WSL)", "wsl.exe ~ -d Ubuntu");
+    local.install(vec![InstalledShell::new("zsh", "/bin/zsh")]);
+    let (handle, workspace) =
+        open_workspace_with_local_terminals(cx, local.clone(), size(px(1280.), px(800.)));
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    settings.update(cx, |store, cx| {
+        store.update(
+            |settings| settings.local_terminal.shell = Some("/bin/bash".into()),
+            cx,
+        )
+    });
+    let open_menu = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            window.click("choose-local-shell", cx)
+        });
+        cx.run_until_parked();
+    };
+    let labels = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            let popup = window.within("popup-menu");
+            (0..)
+                .map_while(|index: usize| popup.try_find(index))
+                .map(|item| item.label().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // A narrow arrow on the button, as high as it.
+    in_frame(cx, handle, |window, _| {
+        let new = window.find("new-local-terminal").bounds();
+        let choose = window.find("choose-local-shell").bounds();
+        assert_eq!(new.size, window.find("open-status").bounds().size);
+        assert_eq!(choose.size, size(px(20.), new.size.height));
+        assert_eq!(new.right(), choose.left());
+    });
+    open_menu(cx);
+    assert_eq!(labels(cx), ["zsh"]);
+    cx.simulate_keystrokes(handle.into(), "escape");
+    assert_eq!(local.launches(), []);
+
+    // One installed since is there the next time the menu opens.
+    local.install(vec![InstalledShell::new("zsh", "/bin/zsh"), ubuntu.clone()]);
+    open_menu(cx);
+    assert_eq!(labels(cx), ["zsh", "Ubuntu (WSL)"]);
+    in_frame(cx, handle, |window, cx| {
+        window.within("popup-menu").click(1_usize, cx)
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            workspace.read(cx).active_tab(),
+            Some(CenterTab::LocalTerminal(LocalTerminalId(1)))
+        );
+        // The keyboard goes to the new terminal.
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+    });
+
+    // It restarts with the shell it opened with; the button itself still
+    // opens the one the settings name.
+    dispatch_from_workspace(cx, handle, RestartLocalTerminal(LocalTerminalId(1)));
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-local-terminal", cx)
+    });
+    let ubuntu = LocalShell::new(&ubuntu.command);
+    assert_eq!(
+        local.shells(),
+        [ubuntu.clone(), ubuntu, LocalShell::new("/bin/bash")]
+    );
+    let saved = cx.update(|cx| settings.read(cx).settings().local_terminal.shell);
+    assert_eq!(saved.as_deref(), Some("/bin/bash"));
+}
+
 #[gpui_kit::test]
 async fn exited_local_terminal_keeps_its_tab_and_restarts_fresh(cx: &mut TestAppContext) {
     let factory = Arc::new(FakeTerminalFactory::exit_first());
@@ -670,6 +746,108 @@ async fn exited_local_terminal_keeps_its_tab_and_restarts_fresh(cx: &mut TestApp
         );
         assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
     });
+}
+
+#[gpui_kit::test]
+async fn a_plain_local_terminal_tab_can_be_renamed_and_go_back(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory).await;
+    let tab = ("local-terminal-tab", 1_u64);
+    let rename = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("local-terminal", 1_u64), cx);
+            window.dispatch_action(Box::new(RenameLocalTerminal(LocalTerminalId(1))), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let before = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(tab).label().map(str::to_owned)
+        })
+        .unwrap();
+
+    rename(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("tab-name").value(), before.as_deref());
+        // The title comes focused and selected: typing replaces it.
+        window.input("构建", cx);
+        window.click("commit", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("commit").is_none()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(tab).label(), Some("构建"));
+    })
+    .unwrap();
+
+    // Clearing the field gives the tab back to the shell's title.
+    rename(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("tab-name", cx);
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.click("commit", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("commit").is_none()
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(tab).label().map(str::to_owned), before);
+    })
+    .unwrap();
+}
+
+/// Saved as it was, the title is still the shell's: the tab goes on
+/// following it.
+#[gpui_kit::test]
+async fn a_local_terminal_tab_saved_unchanged_still_follows_the_shell(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory).await;
+    let wait_for_title = async |cx: &mut TestAppContext, title: &str| {
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            window.find(("local-terminal-tab", 1_u64)).label() == Some(title)
+        })
+        .await;
+    };
+    wait_for_title(cx, "测试终端 1").await;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(RenameLocalTerminal(LocalTerminalId(1))), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("tab-name").value(), Some("测试终端 1"));
+        window.click("commit", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("commit").is_none()
+    })
+    .await;
+
+    // Started again, the shell titles itself anew.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(RestartLocalTerminal(LocalTerminalId(1))), cx);
+    })
+    .unwrap();
+    wait_for_title(cx, "测试终端 2").await;
 }
 
 #[gpui_kit::test]
@@ -1853,6 +2031,182 @@ async fn shift_and_alt_select_a_rectangle_under_a_program_using_the_mouse(cx: &m
         drag_with(window, from, to, shift_alt, cx);
     });
     assert_eq!(copied(cx, handle).as_deref(), Some("NAM\nweb\ndb"));
+    assert_eq!(factory.written_text(), "");
+}
+
+/// Shift and a click take what is selected on to the pointer, however far the
+/// view has scrolled since: the way to a long stretch of a log in Xshell
+/// (issue #233).
+#[gpui_kit::test]
+async fn shift_and_a_click_take_the_selection_on(cx: &mut TestAppContext) {
+    use gpui_kit::Modifiers;
+
+    let text: String = (1..=200).map(|line| format!("line {line}\r\n")).collect();
+    let (handle, workspace, factory) =
+        terminal_printing(cx, String::leak(text.clone() + "end"), "end").await;
+    let wheel = |cx: &mut TestAppContext, lines: f32| {
+        in_frame(cx, handle, |window, cx| {
+            let position = cell_center(window, &factory, 4, 1);
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+                    modifiers: Modifiers::none(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+    };
+    // The row of the view that says `text`.
+    let row_of = |cx: &mut TestAppContext, text: &str| {
+        cx.read(|cx| local_screen(&workspace, cx))
+            .lines()
+            .position(|line| line.trim_end() == text)
+            .unwrap_or_else(|| panic!("no {text:?} in view"))
+    };
+    let shift_click = |cx: &mut TestAppContext, column: usize, row: usize| {
+        in_frame(cx, handle, |window, cx| {
+            let cell = cell_center(window, &factory, column, row);
+            let right_half = point(cell.x + px(2.), cell.y);
+            click_at(window, right_half, Modifiers::shift(), cx);
+        });
+    };
+
+    // The first few letters of the oldest line, then down to the last.
+    wheel(cx, 1000.);
+    let first = row_of(cx, "line 1");
+    in_frame(cx, handle, |window, cx| {
+        let from = cell_center(window, &factory, 0, first);
+        let to = cell_center(window, &factory, 2, first);
+        let (from, to) = (point(from.x - px(2.), from.y), point(to.x + px(2.), to.y));
+        drag_with(window, from, to, Modifiers::none(), cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("lin"));
+    wheel(cx, -1000.);
+    let end = row_of(cx, "end");
+    shift_click(cx, 2, end);
+    let all = text.replace("\r\n", "\n") + "end";
+    assert_eq!(copied(cx, handle).as_deref(), Some(all.as_str()));
+
+    // Again nearer by: the same start, another end.
+    shift_click(cx, 7, end - 1);
+    assert_eq!(
+        copied(cx, handle).as_deref(),
+        Some(all.strip_suffix("\nend").unwrap())
+    );
+
+    // From a click alone, backwards as well, and on with a drag.
+    in_frame(cx, handle, |window, cx| {
+        let cell = cell_center(window, &factory, 2, end);
+        click_at(
+            window,
+            point(cell.x + px(2.), cell.y),
+            Modifiers::none(),
+            cx,
+        );
+        let from = cell_center(window, &factory, 2, end - 1);
+        let to = cell_center(window, &factory, 5, end - 2);
+        let (from, to) = (point(from.x - px(2.), from.y), point(to.x - px(2.), to.y));
+        drag_with(window, from, to, Modifiers::shift(), cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("199\nline 200\nend"));
+
+    // Typing lets go of the selection: Shift and a click start over.
+    cx.update_window(handle.into(), |_, window, cx| window.input("x", cx))
+        .unwrap();
+    cx.run_until_parked();
+    shift_click(cx, 2, end);
+    assert_eq!(copied(cx, handle), None);
+}
+
+/// After a double click, Shift and a click take whole words on.
+#[gpui_kit::test]
+async fn shift_and_a_click_after_a_double_click_take_whole_words(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent};
+
+    let (handle, _, factory) = terminal_printing(cx, TABLE, "done").await;
+    in_frame(cx, handle, |window, cx| {
+        let position = cell_center(window, &factory, 6, 1);
+        click_at(window, position, Modifiers::none(), cx);
+        for event in [
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+            }
+            .to_platform_input(),
+        ] {
+            window.dispatch_event(event, cx);
+        }
+        window.render_frame(cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("NAME"));
+    in_frame(cx, handle, |window, cx| {
+        let position = cell_center(window, &factory, 1, 3);
+        click_at(window, position, Modifiers::shift(), cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("NAME\n7f2  web\n3a9"));
+}
+
+/// Under a program using the mouse, Shift and a drag are the only way to
+/// select: a drag selects anew, and only a click takes the selection on,
+/// even one whose pointer is not quite still.
+#[gpui_kit::test]
+async fn under_a_program_using_the_mouse_only_a_shift_click_takes_the_selection_on(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Modifiers;
+
+    let (handle, _, factory) = terminal_printing(
+        cx,
+        "\x1b[?1000h\x1b[?1006hID   NAME\r\n7f2  web\r\n3a9  db\r\ndone",
+        "done",
+    )
+    .await;
+    // From the left half of one cell to the right half of another.
+    let shift_drag = |cx: &mut TestAppContext, from: (usize, usize), to: (usize, usize)| {
+        in_frame(cx, handle, |window, cx| {
+            let from = cell_center(window, &factory, from.0, from.1);
+            let to = cell_center(window, &factory, to.0, to.1);
+            let (from, to) = (point(from.x - px(2.), from.y), point(to.x + px(2.), to.y));
+            drag_with(window, from, to, Modifiers::shift(), cx);
+        });
+    };
+    shift_drag(cx, (5, 1), (6, 1));
+    assert_eq!(copied(cx, handle).as_deref(), Some("NA"));
+    shift_drag(cx, (0, 2), (2, 2));
+    assert_eq!(copied(cx, handle).as_deref(), Some("7f2"));
+
+    in_frame(cx, handle, |window, cx| {
+        let cell = cell_center(window, &factory, 6, 3);
+        let right_half = point(cell.x + px(2.), cell.y);
+        click_at(window, right_half, Modifiers::shift(), cx);
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("7f2  web\n3a9  db"));
+    in_frame(cx, handle, |window, cx| {
+        let cell = cell_center(window, &factory, 2, 3);
+        let from = point(cell.x + px(1.), cell.y);
+        drag_with(
+            window,
+            from,
+            point(from.x + px(1.), from.y + px(1.)),
+            Modifiers::shift(),
+            cx,
+        );
+    });
+    assert_eq!(copied(cx, handle).as_deref(), Some("7f2  web\n3a9"));
     assert_eq!(factory.written_text(), "");
 }
 

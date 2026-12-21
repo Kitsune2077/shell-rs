@@ -403,7 +403,7 @@ async fn sftp_lists_show_color_icons_until_monochrome_is_chosen(cx: &mut TestApp
         let (folder, file) = (origin(window, "folder"), origin(window, "file"));
         assert_eq!(folder.y, file.y);
         assert!(folder.x < file.x);
-        assert!(folder.y < origin(window, ".config").y);
+        assert!(folder.y < origin(window, ".bashrc").y);
         for id in ["folder", "file", ".bashrc"] {
             assert!(
                 window

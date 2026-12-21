@@ -17,12 +17,12 @@ use super::{
     AiProtocol, AiProvider, AiProviderDraft, AiProviderId, AuthKind, Backspace, BookmarkSide,
     Charset, Credential, CredentialDraft, CredentialId, CredentialKind, DataBits, FlowControl,
     ForwardDraft, ForwardEndpoint, ForwardId, ForwardKind, ForwardRule, GroupDraft, GroupId, Host,
-    HostDraft, HostGroup, HostId, HostOs, JumpServerAuth, JumpServerRoute, JumpServerServer,
-    JumpServerServerDraft, JumpServerServerId, LoginRule, Parity, Protocol, ProxyCommandSettings,
-    ProxyKind, ProxySettings, PublicId, Route, SavedTerminal, SavedTerminalId, SavedTerminalTab,
-    SendDelay, SerialSettings, Snippet, SnippetCategory, SnippetCategoryId, SnippetDraft,
-    SnippetId, SnippetScope, StopBits, TelnetSettings, TerminalGroup, TerminalGroupId,
-    TotpSettings,
+    HostDraft, HostGroup, HostId, HostOs, IdleKeepalive, JumpServerAuth, JumpServerRoute,
+    JumpServerServer, JumpServerServerDraft, JumpServerServerId, LoginRule, Parity, Protocol,
+    ProxyCommandSettings, ProxyKind, ProxySettings, PublicId, Route, SavedTerminal,
+    SavedTerminalId, SavedTerminalTab, SendDelay, SerialSettings, Snippet, SnippetCategory,
+    SnippetCategoryId, SnippetDraft, SnippetId, SnippetScope, StopBits, TelnetSettings,
+    TerminalGroup, TerminalGroupId, TotpSettings,
 };
 
 /// SQLite's only integer type is `i64`, so the `u64` ids cross the boundary
@@ -54,8 +54,8 @@ fn from_sql(id: i64) -> u64 {
 /// host's 编码格式, 37 the JumpServer sources and the hosts entered
 /// through one, 38 whether 状态 shows the host, 39 the organization each
 /// JumpServer host is entered in (a source is one bastion and login, not
-/// one organization).
-const SCHEMA_VERSION: i64 = 39;
+/// one organization), 40 空闲保活 on each host.
+const SCHEMA_VERSION: i64 = 40;
 
 /// The whole schema, as a new database gets it.
 ///
@@ -133,6 +133,10 @@ const SCHEMA_VERSION: i64 = 39;
 ///     not synced: each computer watches its own choice of hosts. Only an
 ///     SSH host is shown; one the form turned into a Telnet host keeps it,
 ///     unused.
+///   - `idle_minutes`, `idle_send` and `idle_command` are 空闲保活: after
+///     how many minutes with nothing typed the host's terminal sends
+///     something by itself, and what; all `NULL` for a host without it,
+///     `idle_command` for every other kind than `command`.
 /// - **login_rules** are what a Telnet host types once logged in, in
 ///   `position` order (issue #188): once the output shows `expect`, `send`
 ///   and Enter. A `hidden` rule's is in the keychain, never here, so its
@@ -285,6 +289,11 @@ CREATE TABLE hosts (
     jumpserver_account_id TEXT CHECK (jumpserver_account_id <> ''),
     status_shown      INTEGER NOT NULL DEFAULT 0 CHECK (status_shown IN (0, 1)),
     jumpserver_org_id TEXT CHECK (jumpserver_org_id <> ''),
+    idle_minutes      INTEGER CHECK (idle_minutes BETWEEN 1 AND 1440),
+    idle_send         TEXT CHECK (idle_send IN ('enter', 'nul', 'command'))
+        CHECK ((idle_minutes IS NULL) = (idle_send IS NULL)),
+    idle_command      TEXT CHECK (idle_command <> '')
+        CHECK ((idle_send IS 'command') = (idle_command IS NOT NULL)),
     CHECK ((auth = 'credential') = (credential_id IS NOT NULL)),
     CHECK ((auth = 'credential') = (username IS NULL)),
     CHECK ((route = 'proxy') = (proxy_kind IS NOT NULL)),
@@ -439,7 +448,7 @@ enum Step {
 ///
 /// A step is history: it says what that version's change was, and stays as
 /// written when `SCHEMA` changes again.
-const STEPS: [(i64, Step); 26] = [
+const STEPS: [(i64, Step); 27] = [
     (
     13,
     // The command snippets.
@@ -772,6 +781,13 @@ COMMIT;",
         // A JumpServer host's organization, which the source used to hold.
         Step::Code(add_jumpserver_orgs),
     ),
+    (
+        39,
+        // 空闲保活 (issue #128): no host has it yet. In this fork the
+        // JumpServer migrations took versions 37-39, so upstream's step
+        // follows as version 40.
+        Step::Code(add_idle_keepalive),
+    ),
 ];
 
 /// Version 37, the JumpServer bastion hosts: the `jumpserver_servers`
@@ -779,21 +795,49 @@ COMMIT;",
 /// SQLite cannot change the CHECK on `route`, so `hosts` is made again as
 /// `add_telnet` makes it.
 fn add_jumpserver(connection: &Connection) -> rusqlite::Result<()> {
-    // Version 37 took the branch, and 38 is merged onto it: the rebuilt
-    // hosts carry `status_shown` too, keeping what a file already had.
+    // Version 37 took the branch, and later versions are merged onto it:
+    // the rebuilt hosts carry `status_shown`, `jumpserver_org_id` and
+    // upstream's 空闲保活 columns when a file already has them, keeping
+    // their values. A file from upstream's 0.1.25 already has the last
+    // three; a file from before 37 has none of them.
     let has_status = column_exists(connection, "hosts", "status_shown")?;
+    let has_org = column_exists(connection, "hosts", "jumpserver_org_id")?;
+    let has_idle = column_exists(connection, "hosts", "idle_minutes")?;
+    let idle_columns = if has_idle {
+        "    idle_minutes      INTEGER CHECK (idle_minutes BETWEEN 1 AND 1440),\n\
+    idle_send         TEXT CHECK (idle_send IN ('enter', 'nul', 'command'))\n\
+        CHECK ((idle_minutes IS NULL) = (idle_send IS NULL)),\n\
+    idle_command      TEXT CHECK (idle_command <> '')\n\
+        CHECK ((idle_send IS 'command') = (idle_command IS NOT NULL)),\n"
+    } else {
+        ""
+    };
+    let idle_list = if has_idle {
+        ", idle_minutes, idle_send, idle_command"
+    } else {
+        ""
+    };
     let sql = JUMPSERVER_HOSTS
         .replace(
             "    /* status_shown */",
             "    status_shown      INTEGER NOT NULL DEFAULT 0 CHECK (status_shown IN (0, 1)),\n",
         )
         .replace(
-            "charset, /* status_select */",
-            if has_status {
-                "charset, status_shown"
-            } else {
-                "charset, 0"
-            },
+            "    /* jumpserver_org_id */",
+            "    jumpserver_org_id TEXT CHECK (jumpserver_org_id <> ''),\n",
+        )
+        .replace("    /* idle_columns */", idle_columns)
+        .replace(
+            "charset, status_shown, jumpserver_org_id/* extra_insert_columns */",
+            &format!("charset, status_shown, jumpserver_org_id{idle_list}"),
+        )
+        .replace(
+            "charset, /* status_select */, /* org_select *//* extra_select_columns */",
+            &format!(
+                "charset, {}, {}{idle_list}",
+                if has_status { "status_shown" } else { "0" },
+                if has_org { "jumpserver_org_id" } else { "NULL" }
+            ),
         );
     connection.pragma_update(None, "foreign_keys", false)?;
     let result = connection.execute_batch(&sql);
@@ -899,6 +943,24 @@ fn add_jumpserver_orgs(connection: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Version 40: 空闲保活 on hosts, for a file that does not have it yet. A
+/// file from upstream's 0.1.25 already has the columns after the JumpServer
+/// rebuild; it keeps its values.
+fn add_idle_keepalive(connection: &Connection) -> rusqlite::Result<()> {
+    let tx = connection.unchecked_transaction()?;
+    if !column_exists(&tx, "hosts", "idle_minutes")? {
+        tx.execute_batch(
+            "ALTER TABLE hosts ADD COLUMN idle_minutes      INTEGER CHECK (idle_minutes BETWEEN 1 AND 1440);
+ALTER TABLE hosts ADD COLUMN idle_send         TEXT CHECK (idle_send IN ('enter', 'nul', 'command'))
+        CHECK ((idle_minutes IS NULL) = (idle_send IS NULL));
+ALTER TABLE hosts ADD COLUMN idle_command      TEXT CHECK (idle_command <> '')
+        CHECK ((idle_send IS 'command') = (idle_command IS NOT NULL));",
+        )?;
+    }
+    tx.execute_batch("PRAGMA user_version = 40;")?;
+    tx.commit()
+}
+
 const JUMPSERVER_HOSTS: &str = "BEGIN;
 CREATE TABLE jumpserver_servers (
     id            INTEGER PRIMARY KEY,
@@ -979,6 +1041,8 @@ CREATE TABLE hosts (
     jumpserver_asset_id  TEXT CHECK (jumpserver_asset_id <> ''),
     jumpserver_account_id TEXT CHECK (jumpserver_account_id <> ''),
     /* status_shown */
+    /* jumpserver_org_id */
+    /* idle_columns */
     CHECK ((auth = 'credential') = (credential_id IS NOT NULL)),
     CHECK ((auth = 'credential') = (username IS NULL)),
     CHECK ((route = 'proxy') = (proxy_kind IS NOT NULL)),
@@ -996,14 +1060,14 @@ INSERT INTO hosts (id, public_id, group_id, sort_order, name, address, port, aut
     serial_flow, telnet_user_prompt, telnet_pass_prompt, sidebar_tool, edited_ms,
     directory_follow, credential_username, one_time_code, one_time_code_prompt, login_commands,
     proxy_command, sync_browsing, legacy_algorithms, backspace, shell_only, line_delay_ms,
-    character_delay_ms, history_file, charset, status_shown)
+    character_delay_ms, history_file, charset, status_shown, jumpserver_org_id/* extra_insert_columns */)
 SELECT id, public_id, group_id, sort_order, name, address, port, auth, username,
     credential_id, route, proxy_kind, proxy_host, proxy_port, proxy_username, notes, os,
     last_connected_at, protocol, serial_baud, serial_data_bits, serial_parity, serial_stop_bits,
     serial_flow, telnet_user_prompt, telnet_pass_prompt, sidebar_tool, edited_ms,
     directory_follow, credential_username, one_time_code, one_time_code_prompt, login_commands,
     proxy_command, sync_browsing, legacy_algorithms, backspace, shell_only, line_delay_ms,
-    character_delay_ms, history_file, charset, /* status_select */
+    character_delay_ms, history_file, charset, /* status_select */, /* org_select *//* extra_select_columns */
 FROM hosts_36;
 DROP TABLE hosts_36;
 CREATE INDEX hosts_group_id ON hosts(group_id);
@@ -1483,7 +1547,8 @@ impl HostDatabase {
                  one_time_code, one_time_code_prompt, login_commands, proxy_command, \
                  sync_browsing, legacy_algorithms, backspace, shell_only, line_delay_ms, \
                  character_delay_ms, history_file, charset, jumpserver_server_id, \
-                 jumpserver_asset_id, jumpserver_account_id, status_shown, jumpserver_org_id \
+                 jumpserver_asset_id, jumpserver_account_id, status_shown, jumpserver_org_id, \
+                 idle_minutes, idle_send, idle_command \
                  FROM hosts ORDER BY id",
             )?
             .query_map([], |row| {
@@ -1595,6 +1660,13 @@ impl HostDatabase {
                     .map(Into::into);
                 host.charset = Charset::from_stored(&row.get::<_, String>(40)?).unwrap_or_default();
                 host.status_shown = row.get(44)?;
+                let idle_send: Option<String> = row.get(47)?;
+                let idle_command: Option<String> = row.get(48)?;
+                host.idle_keepalive = IdleKeepalive::from_stored(
+                    row.get::<_, Option<u32>>(46)?.unwrap_or_default(),
+                    idle_send.as_deref().unwrap_or_default(),
+                    idle_command.as_deref().unwrap_or_default(),
+                );
                 match protocol.as_str() {
                     "serial" => host.protocol = Protocol::Serial(serial.settings()),
                     "telnet" => host.protocol = Protocol::Telnet(telnet),
@@ -2244,10 +2316,10 @@ impl HostDatabase {
              proxy_command, sync_browsing, legacy_algorithms, backspace, shell_only, \
              line_delay_ms, character_delay_ms, history_file, charset, \
              jumpserver_server_id, jumpserver_asset_id, jumpserver_account_id, status_shown, \
-             jumpserver_org_id) \
+             jumpserver_org_id, idle_minutes, idle_send, idle_command) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
              ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, \
-             ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)",
+             ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49)",
             params![
                 to_sql(host.id.0),
                 host.public_id.as_str(),
@@ -2295,6 +2367,9 @@ impl HostDatabase {
                 row.jumpserver_account,
                 host.status_shown,
                 row.jumpserver_org,
+                row.idle_minutes,
+                row.idle_send,
+                row.idle_command,
             ],
         )?;
             write_jumps(connection, host)?;
@@ -2326,7 +2401,8 @@ impl HostDatabase {
              backspace = ?31, shell_only = ?32, line_delay_ms = ?33, \
              character_delay_ms = ?34, history_file = ?35, charset = ?36, \
              jumpserver_server_id = ?37, jumpserver_asset_id = ?38, \
-             jumpserver_account_id = ?39, jumpserver_org_id = ?40 WHERE id = ?1",
+             jumpserver_account_id = ?39, jumpserver_org_id = ?40, \
+             idle_minutes = ?41, idle_send = ?42, idle_command = ?43 WHERE id = ?1",
                 params![
                     to_sql(host.id.0),
                     host.group.map(|group| to_sql(group.0)),
@@ -2368,6 +2444,9 @@ impl HostDatabase {
                     row.jumpserver_asset,
                     row.jumpserver_account,
                     row.jumpserver_org,
+                    row.idle_minutes,
+                    row.idle_send,
+                    row.idle_command,
                 ],
             )?;
             write_jumps(connection, host)?;
@@ -2970,6 +3049,10 @@ struct HostRow<'a> {
     login_commands: &'a str,
     /// Whether an SSH host offers the old algorithms too; never another.
     legacy_algorithms: bool,
+    /// 空闲保活, all `None` without it.
+    idle_minutes: Option<u32>,
+    idle_send: Option<&'static str>,
+    idle_command: Option<&'a str>,
     route: &'static str,
     proxy_kind: Option<&'static str>,
     proxy_host: Option<&'a str>,
@@ -2992,6 +3075,7 @@ impl<'a> HostRow<'a> {
         let prompt =
             |prompt: &'a SharedString| Some(prompt.as_ref()).filter(|prompt| !prompt.is_empty());
         let totp = host.totp.as_ref().filter(|_| host.is_ssh());
+        let idle = host.idle_keepalive.as_ref();
         Self {
             serial: SerialColumns::of(&host.protocol),
             telnet_user_prompt: telnet.and_then(|telnet| prompt(&telnet.user_prompt)),
@@ -3020,6 +3104,9 @@ impl<'a> HostRow<'a> {
                 ""
             },
             legacy_algorithms: host.legacy_algorithms && host.is_ssh(),
+            idle_minutes: idle.map(|idle| idle.minutes),
+            idle_send: idle.map(|idle| idle.send.as_str()),
+            idle_command: idle.and_then(|idle| idle.send.command()).map(AsRef::as_ref),
             route: match host.route {
                 Route::Direct => "direct",
                 Route::Jump(_) => "jump",
@@ -3282,7 +3369,7 @@ fn models_json(provider: &AiProvider) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SnippetCategoryDraft;
+    use crate::{IdleSend, SnippetCategoryDraft};
 
     fn group(id: u64, name: &str, parent: Option<u64>) -> HostGroup {
         HostGroup::new(GroupId(id), GroupDraft::new(name, parent.map(GroupId)))
@@ -4297,18 +4384,127 @@ INSERT INTO hosts (id, name, address, port, auth, credential_id, edited_ms) \
         assert_eq!(db.load().unwrap().hosts[3].totp, None);
     }
 
-    /// The schema of version 38, as files of that version have it:
-    /// today's without the host's JumpServer organization.
+    /// The schema of version 39, as this fork's 0.1.24 files have it:
+    /// today's without 空闲保活.
+    fn schema_39() -> String {
+        let start = SCHEMA.find("    idle_minutes ").unwrap();
+        let last = "CHECK ((idle_send IS 'command') = (idle_command IS NOT NULL)),\n";
+        let end = SCHEMA.find(last).unwrap() + last.len();
+        format!("{}{}", &SCHEMA[..start], &SCHEMA[end..])
+    }
+
+    /// The schema of version 38, as this fork's files of that version have
+    /// it: 39's without the host's JumpServer organization.
     fn schema_38() -> String {
         let column = "    jumpserver_org_id TEXT CHECK (jumpserver_org_id <> ''),\n";
-        assert!(SCHEMA.contains(column));
-        SCHEMA.replace(column, "")
+        let schema = schema_39();
+        assert!(schema.contains(column));
+        schema.replace(column, "")
+    }
+
+    #[test]
+    fn a_version_39_file_gets_the_idle_columns_and_keeps_its_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN;\n{}\nPRAGMA user_version = 39;\nCOMMIT;",
+                schema_39()
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO hosts (id, name, address, port, auth, username, charset, \
+                 status_shown, edited_ms) VALUES (1, 'web', '10.0.0.1', 22, 'password', 'root', \
+                 'gbk', 1, 5)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = HostDatabase::open(&path).unwrap();
+        assert!(dir.path().join("shellrs.db.v39.bak").exists());
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(schema_of(&db.connection), schema_of(&fresh.connection));
+        // Sends nothing by itself, as before; nothing else touched.
+        let web = &db.load().unwrap().hosts[0];
+        assert_eq!(
+            (
+                web.idle_keepalive.clone(),
+                web.charset,
+                web.status_shown,
+                web.edited_ms
+            ),
+            (None, Charset::Gbk, true, 5)
+        );
+    }
+
+    #[test]
+    fn every_host_keeps_what_its_idle_terminal_sends() {
+        let db = HostDatabase::in_memory().unwrap();
+        let uptime = || IdleSend::Command(" uptime".into());
+        let mut web = host(1, "web", None);
+        web.idle_keepalive = Some(IdleKeepalive::new(10, uptime()));
+        db.insert_host(&web).unwrap();
+        let switch = Host::new(
+            HostId(2),
+            HostDraft::telnet("switch", "10.0.0.5", 23, None)
+                .with_idle_keepalive(Some(IdleKeepalive::new(1, IdleSend::Nul))),
+        );
+        db.insert_host(&switch).unwrap();
+        db.insert_host(&host(3, "db", None)).unwrap();
+        let kept = |db: &HostDatabase| -> Vec<Option<IdleKeepalive>> {
+            db.load()
+                .unwrap()
+                .hosts
+                .into_iter()
+                .map(|host| host.idle_keepalive)
+                .collect()
+        };
+        assert_eq!(
+            kept(&db),
+            [
+                Some(IdleKeepalive::new(10, uptime())),
+                Some(IdleKeepalive::new(1, IdleSend::Nul)),
+                None
+            ]
+        );
+        for keepalive in [
+            Some(IdleKeepalive::new(5, IdleSend::Enter)),
+            Some(IdleKeepalive::new(20, IdleSend::Nul)),
+            Some(IdleKeepalive::new(1440, uptime())),
+            None,
+        ] {
+            web.idle_keepalive = keepalive.clone();
+            db.update_host(&web).unwrap();
+            assert_eq!(kept(&db)[0], keepalive);
+        }
+        for wrong in [
+            "UPDATE hosts SET idle_minutes = 0 WHERE id = 2",
+            "UPDATE hosts SET idle_minutes = 1441 WHERE id = 2",
+            "UPDATE hosts SET idle_minutes = NULL WHERE id = 2",
+            "UPDATE hosts SET idle_send = 'tab' WHERE id = 2",
+            "UPDATE hosts SET idle_send = 'command' WHERE id = 2",
+            "UPDATE hosts SET idle_command = 'uptime' WHERE id = 2",
+            "UPDATE hosts SET idle_send = 'command', idle_command = '' WHERE id = 2",
+            "UPDATE hosts SET idle_minutes = 10 WHERE id = 3",
+        ] {
+            assert!(db.connection.execute(wrong, []).is_err(), "{wrong}");
+        }
     }
 
     /// The schema of upstream's version 37 (0.1.24-beta.2): 38's without
     /// the JumpServer tables and columns.
     fn schema_37_upstream() -> String {
         without_jumpserver(schema_38())
+    }
+
+    /// The schema of upstream's version 38 (0.1.25): today's without the
+    /// JumpServer tables, columns and organization.
+    fn schema_38_upstream() -> String {
+        let column = "    jumpserver_org_id TEXT CHECK (jumpserver_org_id <> ''),\n";
+        assert!(SCHEMA.contains(column));
+        without_jumpserver(SCHEMA.replace(column, ""))
     }
 
     /// The schema of version 37, as this fork's files of that version have
@@ -4526,6 +4722,51 @@ INSERT INTO hosts (id, name, address, port, auth, credential_id, edited_ms) \
         assert_eq!(
             (web.status_shown, web.charset, web.edited_ms),
             (true, Charset::Gbk, 5)
+        );
+        assert_eq!(web.route, Route::Direct);
+    }
+
+    #[test]
+    fn an_upstream_version_38_file_gets_the_bastion_tables_and_keeps_its_idle_keepalive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shellrs.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN;\n{}\nPRAGMA user_version = 38;\nCOMMIT;",
+                schema_38_upstream()
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO hosts (id, name, address, port, auth, username, charset, \
+                 status_shown, edited_ms, idle_minutes, idle_send, idle_command) \
+                 VALUES (1, 'web', '10.0.0.1', 22, 'password', 'root', 'gbk', 1, 5, \
+                 10, 'command', ' uptime')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = HostDatabase::open(&path).unwrap();
+        assert!(dir.path().join("shellrs.db.v38.bak").exists());
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(schema_of(&db.connection), schema_of(&fresh.connection));
+        let data = db.load().unwrap();
+        assert!(data.jumpserver_servers.is_empty());
+        let web = &data.hosts[0];
+        assert_eq!(
+            (
+                web.idle_keepalive.clone(),
+                web.charset,
+                web.status_shown,
+                web.edited_ms
+            ),
+            (
+                Some(IdleKeepalive::new(10, IdleSend::Command(" uptime".into()))),
+                Charset::Gbk,
+                true,
+                5
+            )
         );
         assert_eq!(web.route, Route::Direct);
     }

@@ -68,6 +68,11 @@ const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 const EDGE_SCROLL_MOST: i32 = 10;
 
+/// How far, in pixels, the pointer moves with Shift and the button down
+/// before it is a drag rather than a click, under a program that has the
+/// mouse.
+const SHIFT_DRAG_THRESHOLD: f64 = 4.;
+
 /// The key held to open a link with a click, as the tooltip names it.
 #[cfg(target_os = "macos")]
 const OPEN_LINK_KEY: &str = "⌘";
@@ -293,6 +298,13 @@ impl TerminalViewport {
     }
 }
 
+/// Where Shift and the left button went down, in the window and in the text.
+struct ShiftPress {
+    position: gpui_kit::Point<Pixels>,
+    point: TerminalPoint,
+    side: Side,
+}
+
 /// The link under the pointer, and where the pointer is.
 #[derive(Clone, Debug, PartialEq)]
 struct HoveredLink {
@@ -317,6 +329,9 @@ pub struct TerminalView {
     requested_size: TerminalSize,
     /// A selection drag is under way.
     selecting: bool,
+    /// Shift and the left button went down with a selection there already,
+    /// under a program that has the mouse: where, for `press_selection`.
+    shift_press: Option<ShiftPress>,
     /// A selection drag held past the top or the bottom: how many lines
     /// each step scrolls, up when positive, and where across the edge row
     /// the selection ends. The steps run while it is set.
@@ -448,6 +463,7 @@ impl TerminalView {
             ime_reported: None,
             requested_size: TerminalSize::DEFAULT,
             selecting: false,
+            shift_press: None,
             edge_scroll: None,
             edge_scroll_task: None,
             scroll_accumulator: ScrollAccumulator::default(),
@@ -1014,12 +1030,67 @@ impl TerminalView {
         } else if self.selecting {
             // Dragging, the selection follows the pointer into the text
             // that scrolls under it.
+            self.select_anew(cx);
             self.engine.update(cx, |engine, cx| {
                 engine.scroll_selection(lines, cell.1, Column(cell.0), side, cx)
             });
         } else {
             self.engine
                 .update(cx, |engine, cx| engine.scroll(lines, cx));
+        }
+    }
+
+    /// The left button went down over text the mouse selects. With Shift,
+    /// what is selected, or the last click, goes on to the pointer, however
+    /// far the view has scrolled since, as in Xshell (issue #233).
+    ///
+    /// Under a program that has the mouse, Shift and a drag are the only way
+    /// to select, so there a drag selects anew, and only letting go where
+    /// the button went down takes the selection on.
+    fn press_selection(
+        &mut self,
+        event: &MouseDownEvent,
+        point: TerminalPoint,
+        side: Side,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine.read(cx);
+        let program_has_mouse = engine.mode().intersects(TermMode::MOUSE_MODE);
+        let single = event.click_count < 2;
+        if event.modifiers.shift
+            && !event.modifiers.alt
+            && (single || !program_has_mouse)
+            && engine.selection_started()
+        {
+            self.selecting = true;
+            self.shift_press = program_has_mouse.then_some(ShiftPress {
+                position: event.position,
+                point,
+                side,
+            });
+            if !program_has_mouse {
+                self.update_selection(point, side, cx);
+            }
+            return;
+        }
+        let selection_type = match event.click_count {
+            2 => SelectionType::Semantic,
+            count if count >= 3 => SelectionType::Lines,
+            // Alt (Option on a Mac) selects a rectangle, as in PuTTY,
+            // Windows Terminal and Terminal.app (issue #186). A program
+            // using the mouse still hears an Alt click: Shift takes the
+            // mouse back, as always.
+            _ if event.modifiers.alt => SelectionType::Block,
+            _ => SelectionType::Simple,
+        };
+        self.start_selection(point, side, selection_type, cx);
+    }
+
+    /// What Shift went down on turned out to be a drag: a new selection from
+    /// there.
+    fn select_anew(&mut self, cx: &mut Context<Self>) {
+        if let Some(press) = self.shift_press.take() {
+            self.start_selection(press.point, press.side, SelectionType::Simple, cx);
         }
     }
 
@@ -1031,6 +1102,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.selecting = true;
+        self.shift_press = None;
         self.engine.update(cx, |engine, cx| {
             engine.start_selection(point, side, selection_type, cx)
         });
@@ -1047,11 +1119,19 @@ impl TerminalView {
     /// pointer comes back or lets go.
     fn drag_selection(
         &mut self,
+        position: gpui_kit::Point<Pixels>,
         point: TerminalPoint,
         side: Side,
         lines: i32,
         cx: &mut Context<Self>,
     ) {
+        if let Some(press) = &self.shift_press {
+            // A hand is never quite still while it clicks.
+            if (position - press.position).magnitude() < SHIFT_DRAG_THRESHOLD {
+                return;
+            }
+            self.select_anew(cx);
+        }
         self.update_selection(point, side, cx);
         if lines == 0 {
             self.stop_edge_scroll();
@@ -1448,11 +1528,18 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         adjusted_range: &mut Option<Range<usize>>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
+        // Not composing: the screen, for Look Up. Input methods ask while
+        // composing, and then get the composition as before.
+        if self.marked_text.is_empty() && !range.is_empty() {
+            let (text, range) = ScreenText::of(&self.engine.read(cx).snapshot()).text(range);
+            adjusted_range.replace(range);
+            return Some(text);
+        }
         let length = self.marked_text.encode_utf16().count();
         adjusted_range.replace(0..length);
         Some(self.marked_text.clone())
@@ -1515,21 +1602,39 @@ impl EntityInputHandler for TerminalView {
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: Bounds<Pixels>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // Input methods place their candidates by an empty range: those
+        // keep the cursor. A range of text is on screen, for Look Up.
+        if self.marked_text.is_empty()
+            && !range.is_empty()
+            && let Some(viewport) = self.viewport
+        {
+            let screen = ScreenText::of(&self.engine.read(cx).snapshot());
+            let (column, row, width) = screen.cell_of(range.start)?;
+            let end = match screen.cell_of(range.end - 1) {
+                Some((last, last_row, last_width)) if last_row == row => last + last_width,
+                _ => column + width,
+            };
+            return Some(viewport.geometry.cell_bounds(column, row, end - column));
+        }
         self.ime_cursor_bounds
             .or_else(|| self.viewport.map(|viewport| viewport.cursor_bounds))
     }
 
     fn character_index_for_point(
         &mut self,
-        _: gpui_kit::Point<Pixels>,
+        point: gpui_kit::Point<Pixels>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.marked_text.is_empty() {
+            let (column, row) = self.viewport?.cell_at(point)?;
+            return ScreenText::of(&self.engine.read(cx).snapshot()).index_at(column, row);
+        }
         Some(self.marked_selection.end)
     }
 
@@ -2229,19 +2334,7 @@ impl Element for TerminalElement {
                     cx.stop_propagation();
                 } else if button == ReportButton::Left {
                     let (point, side) = viewport.grid_point(event.position);
-                    let selection_type = match event.click_count {
-                        2 => SelectionType::Semantic,
-                        count if count >= 3 => SelectionType::Lines,
-                        // Alt (Option on a Mac) selects a rectangle, as in
-                        // PuTTY, Windows Terminal and Terminal.app (issue
-                        // #186). A program using the mouse still hears an
-                        // Alt click: Shift takes the mouse back, as always.
-                        _ if event.modifiers.alt => SelectionType::Block,
-                        _ => SelectionType::Simple,
-                    };
-                    view.update(cx, |view, cx| {
-                        view.start_selection(point, side, selection_type, cx);
-                    });
+                    view.update(cx, |view, cx| view.press_selection(event, point, side, cx));
                     cx.stop_propagation();
                 }
             }
@@ -2314,7 +2407,9 @@ impl Element for TerminalElement {
             if event.dragging() {
                 let (point, side) = viewport.grid_point(event.position);
                 let lines = viewport.edge_scroll(event.position);
-                view.update(cx, |view, cx| view.drag_selection(point, side, lines, cx));
+                view.update(cx, |view, cx| {
+                    view.drag_selection(event.position, point, side, lines, cx)
+                });
             } else {
                 // Let go where the window did not hear it.
                 view.update(cx, |view, cx| view.finish_selection(cx));
@@ -2592,6 +2687,77 @@ fn screen_cell(
     let column = (local.x / geometry.cell_width).floor() as usize;
     let row = (local.y / geometry.line_height).floor() as usize;
     (column < columns && row < rows).then_some((column, row))
+}
+
+/// The screen as one text, rows joined by newlines, with where each
+/// character sits: what macOS Look Up (a three-finger tap, a force click)
+/// reads through the input handler while nothing is being composed.
+/// shortcut: a soft-wrapped word reads as two words; join wrapped rows if
+/// that matters.
+struct ScreenText {
+    text: Vec<u16>,
+    /// Each character's UTF-16 start, column, row and width in cells.
+    chars: Vec<(usize, usize, usize, usize)>,
+}
+
+impl ScreenText {
+    fn new<'a>(columns: usize, cells: impl IntoIterator<Item = (&'a str, Flags)>) -> Self {
+        let mut screen = Self {
+            text: Vec::new(),
+            chars: Vec::new(),
+        };
+        for (index, (character, flags)) in cells.into_iter().enumerate() {
+            let (column, row) = (index % columns.max(1), index / columns.max(1));
+            if column == 0 && row > 0 {
+                screen.text.push(u16::from(b'\n'));
+            }
+            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let width = if flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            screen.chars.push((screen.text.len(), column, row, width));
+            let character = if character.is_empty() { " " } else { character };
+            screen.text.extend(character.encode_utf16());
+        }
+        screen
+    }
+
+    fn of(snapshot: &TerminalSnapshot) -> Self {
+        Self::new(
+            snapshot.columns,
+            snapshot
+                .cells
+                .iter()
+                .map(|cell| (cell.character.as_str(), cell.flags)),
+        )
+    }
+
+    /// Where the character covering the cell starts.
+    fn index_at(&self, column: usize, row: usize) -> Option<usize> {
+        self.chars
+            .iter()
+            .find(|&&(_, c, r, width)| r == row && (c..c + width).contains(&column))
+            .map(|&(start, ..)| start)
+    }
+
+    /// The column, row and width of the character `index` falls in.
+    fn cell_of(&self, index: usize) -> Option<(usize, usize, usize)> {
+        let at = self.chars.partition_point(|&(start, ..)| start <= index);
+        self.chars
+            .get(at.checked_sub(1)?)
+            .map(|&(_, column, row, width)| (column, row, width))
+    }
+
+    /// The text of `range`, clipped to the screen, and the range it is.
+    fn text(&self, range: Range<usize>) -> (String, Range<usize>) {
+        let end = range.end.min(self.text.len());
+        let start = range.start.min(end);
+        (String::from_utf16_lossy(&self.text[start..end]), start..end)
+    }
 }
 
 /// Which link each cell on screen belongs to, for the pointer's handlers.
@@ -2913,12 +3079,39 @@ mod tests {
     use gpui_kit::{Bounds, FontStyle, FontWeight, Keystroke, ScrollDelta, font, point, px, size};
 
     use super::{
-        Backspace, ScrollAccumulator, ScrollTarget, encode_key, grid_point, painted_cell_text,
-        preedit_caret_position, preedit_cell_layouts, terminal_font,
+        Backspace, ScreenText, ScrollAccumulator, ScrollTarget, encode_key, grid_point,
+        painted_cell_text, preedit_caret_position, preedit_cell_layouts, terminal_font,
     };
 
     fn key(source: &str) -> Keystroke {
         crate::app::parse_keys(source).unwrap()
+    }
+
+    #[test]
+    fn look_up_reads_the_screen_by_cell() {
+        let plain = Flags::empty();
+        // `a你😀` over `ok  `: 你 takes two cells, 😀 two UTF-16 units.
+        let screen = ScreenText::new(
+            4,
+            [
+                ("a", plain),
+                ("你", Flags::WIDE_CHAR),
+                ("", Flags::WIDE_CHAR_SPACER),
+                ("😀", plain),
+                ("o", plain),
+                ("k", plain),
+                ("", plain),
+                (" ", plain),
+            ],
+        );
+        assert_eq!(screen.text(0..100), ("a你😀\nok  ".to_owned(), 0..9));
+        assert_eq!(screen.index_at(2, 0), Some(1), "the spacer half of 你");
+        assert_eq!(screen.index_at(3, 0), Some(2));
+        assert_eq!(screen.index_at(1, 1), Some(6));
+        assert_eq!(screen.cell_of(1), Some((1, 0, 2)));
+        assert_eq!(screen.cell_of(3), Some((3, 0, 1)), "inside 😀");
+        assert_eq!(screen.cell_of(6), Some((1, 1, 1)));
+        assert_eq!(screen.text(5..7), ("ok".to_owned(), 5..7));
     }
 
     #[test]

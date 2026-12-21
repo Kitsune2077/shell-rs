@@ -95,9 +95,11 @@ Local terminals keep Snippets, Projects and Files in that order. Projects appear
 | System | When blank | Menu choices |
 | --- | --- | --- |
 | macOS, Linux | User’s login shell | Installed zsh, bash, sh, fish, nu and pwsh, including Homebrew installations. |
-| Windows | PowerShell 7, Windows PowerShell, then cmd.exe | PowerShell 7 if installed, Windows PowerShell and cmd.exe. |
+| Windows | PowerShell 7, Windows PowerShell, then cmd.exe | PowerShell 7 and Git Bash if installed, Windows PowerShell, cmd.exe and each WSL distribution. |
 
 Use “Choose file…” for csh, ksh, dash or other unlisted programs. A shell without arguments, such as `/bin/bash` or `zsh`, starts as a login shell and reads files such as `~/.zprofile`. Programs and commands with arguments run as written.
+
+To use another shell now and then, leave this setting alone and click the arrow beside the terminal icon in the title bar. Its menu lists the same shells and checks for them each time it opens. A terminal opened this way keeps its shell when restarted. The terminal icon, ⌘T and Projects still use the shell set here. WSL starts in the distribution’s home folder.
 
 **Turning off “Keep terminal output” deletes all retained output.** It’s enabled by default. See [Projects](right-sidebar.md#projects).
 
@@ -127,7 +129,7 @@ Remote files opened in another app each get a folder under `ShellRS-open-…`. C
 | Pane order | Local on the left, remote on the right | “Remote on the left, local on the right” swaps both panes, including their toolbars, paths and status bars. Open tabs keep pane widths. The queue and Files sidebar stay unchanged. |
 | Icon style | Color | Monochrome uses gray line icons like the rest of the interface. The preview below shows a few examples in the chosen style. Changes apply at once to the file lists of every SFTP tab and to the upload and download confirmations. |
 
-Color (the default) tells file types and common folder names apart, such as shell scripts, configuration files, archives and images, or folders like `.config`, `logs` and `node_modules`, whatever the case of the name. Plain folders are yellow, as in WinSCP and Xftp, and a link’s icon has a small arrow at its bottom left. Color icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT). Some use light variants in light mode.
+With color icons, every folder has the same yellow icon. Files are sorted into scripts and programs, code, configuration, Docker files, archives and disk images, images, audio and video, documents, keys and certificates, databases, and everything else (logs, plain text and so on), with one icon for each. The type comes from the file’s name and extension, whatever their case. A link’s icon has a small arrow at its bottom left. Color icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT).
 
 ## Highlighting
 

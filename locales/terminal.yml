@@ -63,6 +63,10 @@ terminal.local.restart:
   zh-CN: 重新启动
   en: Restart
   ja: 再起動
+terminal.local.rename:
+  zh-CN: 重命名标签…
+  en: Rename tab…
+  ja: タブの名前を変更…
 
 # Notes written into the terminal itself
 terminal.notice.disconnected:
@@ -312,6 +316,12 @@ terminal.highlight.invalid:
   zh-CN: 正则表达式写法有误
   en: Not a valid regular expression
   ja: 正規表現が正しくありません
+
+# cmd.exe, as Windows names it.
+terminal.shell.command_prompt:
+  zh-CN: 命令提示符
+  en: Command Prompt
+  ja: コマンドプロンプト
 
 # Local shell
 terminal.pty.open_failed:
